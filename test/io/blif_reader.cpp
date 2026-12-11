@@ -1,5 +1,6 @@
 #include <catch.hpp>
 
+#include <clocale>
 #include <sstream>
 #include <string>
 
@@ -13,6 +14,7 @@
 #include <mockturtle/networks/klut.hpp>
 #include <mockturtle/networks/mig.hpp>
 #include <mockturtle/networks/sequential.hpp>
+#include <mockturtle/views/names_view.hpp>
 
 #include <kitty/kitty.hpp>
 #include <lorina/blif.hpp>
@@ -54,6 +56,20 @@ TEST_CASE( "Reject a BLIF latch in a combinational network", "[blif_reader]" )
   klut_network klut;
   std::istringstream in( ".model top\n.inputs a\n.outputs state\n.latch a state\n.end\n" );
   CHECK_THROWS_AS( lorina::read_blif_model( in, blif_reader( klut ) ), std::invalid_argument );
+}
+
+TEST_CASE( "Keep UTF-8 bytes of BLIF names in single-byte locales", "[blif_reader]" )
+{
+  /* 0xA0, the last byte of "à", is a space in these locales. */
+  const std::string previous = std::setlocale( LC_CTYPE, nullptr );
+  static_cast<void>( std::setlocale( LC_CTYPE, "French_France.1252" ) || std::setlocale( LC_CTYPE, "fr_FR.ISO-8859-1" ) );
+  names_view<klut_network> klut;
+  std::istringstream in( ".model top\n.inputs \xc3\xa0\n.outputs \xc3\xa0\n.end\n" );
+  const auto result = lorina::read_blif_model( in, blif_reader( klut ) );
+  std::setlocale( LC_CTYPE, previous.c_str() );
+  REQUIRE( result == lorina::return_code::success );
+  CHECK( klut.get_name( klut.make_signal( klut.pi_at( 0 ) ) ) == "\xc3\xa0" );
+  CHECK( klut.get_output_name( 0 ) == "\xc3\xa0" );
 }
 
 TEST_CASE( "BLIF reports undriven outputs in the whole-stream reader", "[blif_reader]" )
