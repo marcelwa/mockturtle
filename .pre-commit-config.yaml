@@ -7,7 +7,7 @@ repos:
       - id: trailing-whitespace
         exclude: lib/
   - repo: https://github.com/crate-ci/typos
-    rev: v1.8.1
+    rev: v1.52.0
     hooks:
       - id: typos
         exclude: ^(lib/|experiments/|docs/|.github/|.ql/)

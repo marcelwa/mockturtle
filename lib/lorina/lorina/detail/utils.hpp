@@ -112,20 +112,20 @@ inline std::string join( const T& t, const std::string& sep )
 
 /* string utils are from https://stackoverflow.com/a/217605 */
 
+/* ASCII only: std::isspace is locale-dependent and may treat UTF-8 bytes as spaces. */
+inline bool is_space( char c )
+{
+  return c == ' ' || ( c >= '\t' && c <= '\r' );
+}
+
 inline void ltrim( std::string& s )
 {
-  s.erase( s.begin(), std::find_if( s.begin(), s.end(), []( int ch ) {
-             return !std::isspace( ch );
-           } ) );
+  s.erase( s.begin(), std::find_if_not( s.begin(), s.end(), is_space ) );
 }
 
 inline void rtrim( std::string& s )
 {
-  s.erase( std::find_if( s.rbegin(), s.rend(), []( int ch ) {
-             return !std::isspace( ch );
-           } )
-               .base(),
-           s.end() );
+  s.erase( std::find_if_not( s.rbegin(), s.rend(), is_space ).base(), s.end() );
 }
 
 inline void trim( std::string& s )
