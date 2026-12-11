@@ -58,6 +58,15 @@ TEST_CASE( "Reject a BLIF latch in a combinational network", "[blif_reader]" )
   CHECK_THROWS_AS( lorina::read_blif_model( in, blif_reader( klut ) ), std::invalid_argument );
 }
 
+TEST_CASE( "Read BLIF inputs declared after the gates that use them", "[blif_reader]" )
+{
+  klut_network klut;
+  std::istringstream in( ".model top\n.inputs b\n.outputs y\n.names a b y\n10 1\n.inputs a\n.end\n" );
+  REQUIRE( lorina::read_blif_model( in, blif_reader( klut ) ) == lorina::return_code::success );
+  CHECK( klut.num_pis() == 2u );
+  CHECK( klut.num_gates() == 1u );
+}
+
 TEST_CASE( "Keep UTF-8 bytes of BLIF names in single-byte locales", "[blif_reader]" )
 {
   /* 0xA0, the last byte of "à", is a space in these locales. */

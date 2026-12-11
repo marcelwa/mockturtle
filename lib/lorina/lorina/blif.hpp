@@ -475,6 +475,8 @@ namespace detail
           }
           on_action.declare_known( s );
           reader.on_input( s );
+          /* release gates that were read before this input was declared */
+          on_action.compute_dependencies<GATE_FN>( s );
         }
         continue;
       }
