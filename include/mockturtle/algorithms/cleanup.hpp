@@ -216,15 +216,16 @@ void cleanup_dangling_impl( NtkSrc const& ntk, NtkDest& dest, LeavesIterator beg
     /* copy name */
     if constexpr ( has_has_name_v<NtkSrc> && has_get_name_v<NtkSrc> && has_set_name_v<NtkDest> )
     {
+      /* a gate that collapses onto an input must not rename it */
+      auto const copy_name = [&]( auto const& from, auto const& to ) {
+        if ( ntk.has_name( from ) && ( !dest.is_ci( dest.get_node( to ) ) || dest.is_complemented( to ) ) )
+        {
+          dest.set_name( to, ntk.get_name( from ) );
+        }
+      };
       auto const s = ntk.make_signal( node );
-      if ( ntk.has_name( s ) )
-      {
-        dest.set_name( old_to_new[node], ntk.get_name( s ) );
-      }
-      if ( ntk.has_name( !s ) )
-      {
-        dest.set_name( !old_to_new[node], ntk.get_name( !s ) );
-      }
+      copy_name( s, old_to_new[node] );
+      copy_name( !s, !old_to_new[node] );
     }
   } );
 }
@@ -377,15 +378,16 @@ void cleanup_luts_impl( Ntk const& ntk, Ntk& dest, LeavesIterator begin, LeavesI
 
     if constexpr ( has_has_name_v<Ntk> && has_get_name_v<Ntk> && has_set_name_v<Ntk> )
     {
+      /* a gate that collapses onto an input must not rename it */
+      auto const copy_name = [&]( auto const& from, auto const& to ) {
+        if ( ntk.has_name( from ) && ( !dest.is_ci( dest.get_node( to ) ) || dest.is_complemented( to ) ) )
+        {
+          dest.set_name( to, ntk.get_name( from ) );
+        }
+      };
       auto const s = ntk.make_signal( n );
-      if ( ntk.has_name( s ) )
-      {
-        dest.set_name( old_to_new[n], ntk.get_name( s ) );
-      }
-      if ( ntk.has_name( !s ) )
-      {
-        dest.set_name( !old_to_new[n], ntk.get_name( !s ) );
-      }
+      copy_name( s, old_to_new[n] );
+      copy_name( !s, !old_to_new[n] );
     }
   } );
 }

@@ -198,6 +198,7 @@
 #include "mockturtle/utils/string_utils.hpp"
 #include "mockturtle/utils/super_utils.hpp"
 #include "mockturtle/utils/tech_library.hpp"
+#include "mockturtle/utils/topological_literals.hpp"
 #include "mockturtle/utils/truth_table_cache.hpp"
 #include "mockturtle/utils/truth_table_utils.hpp"
 #include "mockturtle/utils/window_utils.hpp"

@@ -39,12 +39,19 @@
 
 #include "../networks/sequential.hpp"
 #include "../traits.hpp"
+#include "../utils/topological_literals.hpp"
 
+#include <fmt/format.h>
+
+#include <array>
 #include <cassert>
-#include <cstdio>
-#include <cstring>
+#include <cstdint>
 #include <fstream>
 #include <iostream>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace mockturtle
 {
@@ -65,38 +72,211 @@ inline void encode( std::vector<unsigned char>& buffer, uint32_t lit )
   buffer.push_back( ch );
 }
 
+/* numbers the nodes, throws if the binary AIGER format cannot represent the network */
+template<typename Ntk>
+topological_literals<Ntk> prepare_aiger( Ntk const& aig )
+{
+  if constexpr ( has_num_registers_v<Ntk> && has_foreach_ri_v<Ntk> && has_foreach_ro_v<Ntk> )
+  {
+    /* counted, because views may override `num_pis` and `num_pos` but not `num_cis` and `num_cos` */
+    uint32_t num_ros = 0u;
+    uint32_t num_ris = 0u;
+    aig.foreach_ro( [&]( auto const& ) { ++num_ros; } );
+    aig.foreach_ri( [&]( auto const& ) { ++num_ris; } );
+    if ( num_ros != num_ris )
+    {
+      throw std::invalid_argument( fmt::format( "register outputs and register inputs must be paired, but the network has {} and {}", num_ros, num_ris ) );
+    }
+  }
+
+  /* the symbol table holds one name per line */
+  [[maybe_unused]] auto const check_name = []( std::string const& name, std::string const& kind, uint32_t index ) {
+    if ( name.find_first_of( std::string{ '\n', '\r', '\0' } ) != std::string::npos )
+    {
+      throw std::invalid_argument( fmt::format( "the name of {} {} contains a line break or a null byte", kind, index ) );
+    }
+  };
+  if constexpr ( has_has_name_v<Ntk> && has_get_name_v<Ntk> )
+  {
+    [[maybe_unused]] auto const check_node = [&]( auto const& n, std::string const& kind, uint32_t index ) {
+      if ( auto const s = aig.make_signal( n ); aig.has_name( s ) )
+      {
+        check_name( aig.get_name( s ), kind, index );
+      }
+    };
+    aig.foreach_pi( [&]( auto const& n, uint32_t index ) { check_node( n, "input", index ); } );
+    if constexpr ( has_foreach_ro_v<Ntk> )
+    {
+      aig.foreach_ro( [&]( auto const& n, uint32_t index ) { check_node( n, "register", index ); } );
+    }
+  }
+  if constexpr ( has_has_output_name_v<Ntk> && has_get_output_name_v<Ntk> )
+  {
+    aig.foreach_po( [&]( auto const&, uint32_t index ) {
+      if ( aig.has_output_name( index ) )
+      {
+        check_name( aig.get_output_name( index ), "output", index );
+      }
+    } );
+  }
+
+  topological_literals<Ntk> literals( aig, true );
+  if constexpr ( has_is_and_v<Ntk> )
+  {
+    for ( auto const& n : literals.gates() )
+    {
+      if ( !aig.is_and( n ) )
+      {
+        throw std::invalid_argument( "AIGER files can only represent AND gates" );
+      }
+    }
+  }
+  return literals;
+}
+
+template<typename Ntk>
+void write_aiger( Ntk const& aig, topological_literals<Ntk> const& literals, std::ostream& os )
+{
+  /* a network type is treated as sequential if it can report and iterate registers */
+  constexpr bool is_sequential = has_num_registers_v<Ntk> && has_foreach_ri_v<Ntk> && has_foreach_ro_v<Ntk>;
+
+  using node = typename Ntk::node;
+  using signal = typename Ntk::signal;
+
+  uint32_t num_latches = 0u;
+  if constexpr ( is_sequential )
+  {
+    num_latches = aig.num_registers();
+  }
+  else
+  {
+    assert( aig.is_combinational() && "Network has to be combinational" );
+  }
+
+  /* HEADER */
+  auto const num_gates = static_cast<uint32_t>( literals.gates().size() );
+  os << fmt::format( "aig {} {} {} {} {}\n", aig.num_pis() + num_latches + num_gates, aig.num_pis(), num_latches, aig.num_pos(), num_gates );
+
+  /* LATCHES */
+  if constexpr ( is_sequential )
+  {
+    aig.foreach_ri( [&]( signal const& f, uint32_t index ) {
+      /* `aiger_reader` maps the AIGER reset value onto `register_t::init` as
+         0 (ZERO), 1 (ONE), or -1 (NONDETERMINISTIC) narrowed to uint8_t.
+
+         The reset value is always written explicitly.  An omitted reset value
+         means 0 in the AIGER format, so leaving it out would silently turn an
+         uninitialized register into a zero-initialized one.  A register whose
+         reset is undefined is instead encoded the way the format prescribes:
+         by repeating the latch's own current-state literal. */
+      auto const init = aig.register_at( index ).init;
+      uint32_t const reset = init == register_init::zero  ? 0u
+                             : init == register_init::one ? 1u
+                                                          : 2 * ( aig.num_pis() + index + 1u );
+
+      os << fmt::format( "{} {}\n", literals[f], reset );
+    } );
+  }
+
+  /* POs */
+  aig.foreach_po( [&]( signal const& f ) {
+    os << fmt::format( "{}\n", literals[f] );
+  } );
+
+  /* GATES */
+  std::vector<unsigned char> buffer;
+  uint32_t lit = 2 * ( aig.num_pis() + num_latches );
+  for ( node const& n : literals.gates() )
+  {
+    lit += 2;
+
+    std::array<uint32_t, 2u> fanins{};
+    aig.foreach_fanin( n, [&]( signal const& fi, uint32_t index ) {
+      fanins[index] = literals[fi];
+    } );
+    if ( fanins[0] > fanins[1] )
+    {
+      std::swap( fanins[0], fanins[1] );
+    }
+
+    assert( fanins[1] < lit );
+    encode( buffer, lit - fanins[1] );
+    encode( buffer, fanins[1] - fanins[0] );
+  }
+
+  for ( const auto& b : buffer )
+  {
+    os.put( b );
+  }
+
+  /* symbol table */
+  if constexpr ( has_has_name_v<Ntk> && has_get_name_v<Ntk> )
+  {
+    aig.foreach_pi( [&]( node const& i, uint32_t index ) {
+      if ( !aig.has_name( aig.make_signal( i ) ) )
+        return;
+
+      os << fmt::format( "i{} {}\n", index, aig.get_name( aig.make_signal( i ) ) );
+    } );
+
+    /* register outputs carry the latch names, mirroring `on_latch_name` */
+    if constexpr ( is_sequential )
+    {
+      aig.foreach_ro( [&]( node const& i, uint32_t index ) {
+        if ( !aig.has_name( aig.make_signal( i ) ) )
+          return;
+
+        os << fmt::format( "l{} {}\n", index, aig.get_name( aig.make_signal( i ) ) );
+      } );
+    }
+  }
+  if constexpr ( has_has_output_name_v<Ntk> && has_get_output_name_v<Ntk> )
+  {
+    aig.foreach_po( [&]( signal const& f, uint32_t index ) {
+      if ( !aig.has_output_name( index ) )
+        return;
+
+      os << fmt::format( "o{} {}\n", index, aig.get_output_name( index ) );
+    } );
+  }
+
+  /* COMMENT */
+  os.put( 'c' );
+}
+
 } // namespace detail
 
 /*! \brief Writes an AIG network in binary AIGER format into a file
- *
- * This function should be only called on "clean" aig_networks, e.g.,
- * immediately after `cleanup_dangling`.
  *
  * Sequential networks (e.g., `sequential<aig_network>`) are supported: their
  * registers are emitted as AIGER latches.  For a network type that does not
  * implement `foreach_ri`/`num_registers`, a latch count of 0 is written and the
  * network is asserted to be combinational.
  *
- * The binary AIGER format encodes the primary inputs and the register outputs
- * implicitly, by requiring that variables `1..I` are the primary inputs and
- * variables `I+1..I+L` are the register outputs.  Networks must therefore be
- * built by creating all primary inputs first, then all register outputs, before
- * any gate.  This matches the order in which `aiger_reader` constructs a network
- * and is checked by an assertion.
+ * The binary AIGER format requires that variables `1..I` are the primary inputs,
+ * variables `I+1..I+L` are the register outputs, and the gates follow without
+ * gaps and in topological order.  Nodes are renumbered accordingly, so inputs
+ * may have been created after gates, and the network may contain dead nodes.
+ *
+ * Throws `std::invalid_argument` if register outputs and register inputs are not
+ * paired, if a name contains a line break or a null byte, if a gate is not an AND
+ * gate, or if a gate depends on a node that is neither a gate nor an input.
  *
  * **Required network functions:**
  * - `num_cis`
  * - `num_cos`
  * - `foreach_gate`
  * - `foreach_fanin`
+ * - `foreach_pi`
  * - `foreach_po`
  * - `get_node`
  * - `is_complemented`
- * - `node_to_index`
+ * - `get_constant`
  *
  * **Optional network functions (enable sequential support):**
  * - `num_registers`
  * - `foreach_ri`
+ * - `foreach_ro`
  * - `register_at`
  *
  * \param aig AIG network
@@ -114,168 +294,31 @@ inline void write_aiger( Ntk const& aig, std::ostream& os )
   static_assert( has_get_node_v<Ntk>, "Ntk does not implement the get_node method" );
   static_assert( has_is_complemented_v<Ntk>, "Ntk does not implement the is_complemented method" );
 
-  /* a network type is treated as sequential if it can report and iterate registers */
-  constexpr bool is_sequential = has_num_registers_v<Ntk> && has_foreach_ri_v<Ntk> && has_foreach_ro_v<Ntk>;
-
-  using node = typename Ntk::node;
-  using signal = typename Ntk::signal;
-
-  uint32_t num_latches = 0u;
-  if constexpr ( is_sequential )
-  {
-    num_latches = aig.num_registers();
-  }
-  else
-  {
-    assert( aig.is_combinational() && "Network has to be combinational" );
-  }
-
-#ifndef NDEBUG
-  /* the binary format encodes CIs implicitly: PIs must be variables 1..I and
-     register outputs must be variables I+1..I+L */
-  aig.foreach_pi( [&]( node const& n, uint32_t index ) {
-    assert( aig.node_to_index( n ) == index + 1u &&
-            "primary inputs must be the first nodes created in the network" );
-  } );
-  if constexpr ( is_sequential )
-  {
-    aig.foreach_ro( [&]( node const& n, uint32_t index ) {
-      assert( aig.node_to_index( n ) == aig.num_pis() + index + 1u &&
-              "register outputs must be created after all primary inputs and before any gate" );
-    } );
-  }
-#endif
-
-  uint32_t const M = aig.num_cis() + aig.num_gates();
-
-  /* HEADER */
-  char string_buffer[1024];
-  snprintf( string_buffer, sizeof( string_buffer ), "aig %u %u %u %u %u\n", M, aig.num_pis(), num_latches, aig.num_pos(), aig.num_gates() );
-  os.write( &string_buffer[0], sizeof( unsigned char ) * std::strlen( string_buffer ) );
-
-  /* LATCHES */
-  if constexpr ( is_sequential )
-  {
-    aig.foreach_ri( [&]( signal const& f, uint32_t index ) {
-      uint32_t const next = 2 * aig.node_to_index( aig.get_node( f ) ) + aig.is_complemented( f );
-
-      /* `aiger_reader` maps the AIGER reset value onto `register_t::init` as
-         0 (ZERO), 1 (ONE), or -1 (NONDETERMINISTIC) narrowed to uint8_t.
-
-         The reset value is always written explicitly.  An omitted reset value
-         means 0 in the AIGER format, so leaving it out would silently turn an
-         uninitialized register into a zero-initialized one.  A register whose
-         reset is undefined is instead encoded the way the format prescribes:
-         by repeating the latch's own current-state literal. */
-      auto const init = aig.register_at( index ).init;
-      uint32_t const reset = init == register_init::zero  ? 0u
-                             : init == register_init::one ? 1u
-                                                          : 2 * ( aig.num_pis() + index + 1u );
-
-      snprintf( string_buffer, sizeof( string_buffer ), "%u %u\n", next, reset );
-      os.write( &string_buffer[0], sizeof( unsigned char ) * std::strlen( string_buffer ) );
-    } );
-  }
-
-  /* POs */
-  aig.foreach_po( [&]( signal const& f ) {
-    sprintf( string_buffer, "%u\n", uint32_t( 2 * aig.node_to_index( aig.get_node( f ) ) + aig.is_complemented( f ) ) );
-    os.write( &string_buffer[0], sizeof( unsigned char ) * std::strlen( string_buffer ) );
-  } );
-
-  /* GATES */
-  std::vector<unsigned char> buffer;
-  aig.foreach_gate( [&]( node const& n ) {
-    std::vector<uint32_t> lits;
-    lits.push_back( 2 * aig.node_to_index( n ) );
-
-    aig.foreach_fanin( n, [&]( signal const& fi ) {
-      lits.push_back( 2 * aig.node_to_index( aig.get_node( fi ) ) + aig.is_complemented( fi ) );
-    } );
-
-    if ( lits[1] > lits[2] )
-    {
-      auto const tmp = lits[1];
-      lits[1] = lits[2];
-      lits[2] = tmp;
-    }
-
-    assert( lits[2] < lits[0] );
-    detail::encode( buffer, lits[0] - lits[2] );
-    detail::encode( buffer, lits[2] - lits[1] );
-  } );
-
-  for ( const auto& b : buffer )
-  {
-    os.put( b );
-  }
-
-  /* symbol table */
-  if constexpr ( has_has_name_v<Ntk> && has_get_name_v<Ntk> )
-  {
-    aig.foreach_pi( [&]( node const& i, uint32_t index ) {
-      if ( !aig.has_name( aig.make_signal( i ) ) )
-        return;
-
-      sprintf( string_buffer, "i%u %s\n",
-               uint32_t( index ),
-               aig.get_name( aig.make_signal( i ) ).c_str() );
-      os.write( &string_buffer[0], sizeof( unsigned char ) * std::strlen( string_buffer ) );
-    } );
-
-    /* register outputs carry the latch names, mirroring `on_latch_name` */
-    if constexpr ( is_sequential )
-    {
-      aig.foreach_ro( [&]( node const& i, uint32_t index ) {
-        if ( !aig.has_name( aig.make_signal( i ) ) )
-          return;
-
-        snprintf( string_buffer, sizeof( string_buffer ), "l%u %s\n",
-                  uint32_t( index ),
-                  aig.get_name( aig.make_signal( i ) ).c_str() );
-        os.write( &string_buffer[0], sizeof( unsigned char ) * std::strlen( string_buffer ) );
-      } );
-    }
-  }
-  if constexpr ( has_has_output_name_v<Ntk> && has_get_output_name_v<Ntk> )
-  {
-    aig.foreach_po( [&]( signal const& f, uint32_t index ) {
-      if ( !aig.has_output_name( index ) )
-        return;
-
-      sprintf( string_buffer, "o%u %s\n",
-               uint32_t( index ),
-               aig.get_output_name( index ).c_str() );
-      os.write( &string_buffer[0], sizeof( unsigned char ) * std::strlen( string_buffer ) );
-    } );
-  }
-
-  /* COMMENT */
-  os.put( 'c' );
+  detail::write_aiger( aig, detail::prepare_aiger( aig ), os );
 }
 
 /*! \brief Writes an AIG network in binary AIGER format into a file
  *
- * This function should be only called on "clean" aig_networks, e.g.,
- * immediately after `cleanup_dangling`.
- *
  * Sequential networks (e.g., `sequential<aig_network>`) are supported: their
  * registers are emitted as AIGER latches.  See the `std::ostream` overload for
- * the requirements this places on the order in which the network was built.
+ * the numbering of nodes and for the exceptions, which are thrown before the file
+ * is opened.
  *
  * **Required network functions:**
  * - `num_cis`
  * - `num_cos`
  * - `foreach_gate`
  * - `foreach_fanin`
+ * - `foreach_pi`
  * - `foreach_po`
  * - `get_node`
  * - `is_complemented`
- * - `node_to_index`
+ * - `get_constant`
  *
  * **Optional network functions (enable sequential support):**
  * - `num_registers`
  * - `foreach_ri`
+ * - `foreach_ro`
  * - `register_at`
  *
  * \param aig AIG network
@@ -284,8 +327,10 @@ inline void write_aiger( Ntk const& aig, std::ostream& os )
 template<typename Ntk>
 inline void write_aiger( Ntk const& aig, std::string const& filename )
 {
+  auto const literals = detail::prepare_aiger( aig );
+
   std::ofstream os( filename.c_str(), std::ofstream::out | std::ofstream::binary );
-  write_aiger( aig, os );
+  detail::write_aiger( aig, literals, os );
   os.close();
 }
 

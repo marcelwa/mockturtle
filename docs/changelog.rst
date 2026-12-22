@@ -47,6 +47,7 @@ v0.4 (not yet released)
     - Cycle-accurate simulation of sequential networks (`simulate_sequential`) `#708 <https://github.com/lsils/mockturtle/pull/708>`_
 * I/O:
     - Write gates to GENLIB file (`write_genlib`) `#606 <https://github.com/lsils/mockturtle/pull/606>`_
+    - Number nodes topologically when writing AIGER files, so that networks may have dead nodes or inputs created after gates, and support names of any length (`write_aiger`)
 * Views:
     - Add cost view to evaluate costs in the network and to maintain contexts (`cost_view`) `#554 <https://github.com/lsils/mockturtle/pull/554>`_
     - Support for external don't cares (`dont_care_view`) `#585 <https://github.com/lsils/mockturtle/pull/585>`_
@@ -65,6 +66,7 @@ v0.4 (not yet released)
     - Adding Boolean matching for multi-output cells (`tech_library`) `#623 <https://github.com/lsils/mockturtle/pull/623>`_
     - Adding Boolean matching with don't cares for databases (`exact_library`) `#623 <https://github.com/lsils/mockturtle/pull/623>`_
     - Adding Boolean evaluation for index lists (`list_simulator`) `#675 <https://github.com/lsils/mockturtle/pull/675>`_
+    - Number nodes topologically when encoding index lists instead of aborting on networks that are not in index order (`encode`)
 
 v0.3 (July 12, 2022)
 --------------------
