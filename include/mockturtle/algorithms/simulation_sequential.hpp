@@ -153,13 +153,22 @@ inline constexpr bool has_compute_pi_at_cycle_v = has_compute_pi_at_cycle<Simula
 template<class SimulationType, class Ntk>
 void simulate_gates( Ntk const& ntk, node_map<SimulationType, Ntk>& node_to_value )
 {
-  ntk.foreach_gate( [&]( auto const& n ) {
-    std::vector<SimulationType> fanin_values( ntk.fanin_size( n ) );
-    ntk.foreach_fanin( n, [&]( auto const& f, auto i ) {
-      fanin_values[i] = node_to_value[f];
-    } );
-    node_to_value[n] = ntk.compute( n, fanin_values.begin(), fanin_values.end() );
-  } );
+  /* primary inputs and register outputs already hold their values and are never evaluated */
+  std::vector<bool> evaluated( ntk.size() );
+  auto const mark = [&]( auto const& n ) { evaluated[ntk.node_to_index( n )] = true; };
+  mark( ntk.get_node( ntk.get_constant( false ) ) );
+  mark( ntk.get_node( ntk.get_constant( true ) ) );
+
+  auto const has_value = [&]( auto const& n ) { return evaluated[ntk.node_to_index( n )]; };
+  auto const evaluate = [&]( auto const& n ) {
+    node_to_value[n] = simulate_gate<SimulationType>( ntk, n, node_to_value );
+    mark( n );
+  };
+  simulate_gates( ntk, has_value, evaluate );
+
+  /* a register input may refer to a dead node */
+  std::vector<node<Ntk>> stack;
+  ntk.foreach_ri( [&]( auto const& f ) { simulate_cone( ntk, ntk.get_node( f ), stack, has_value, evaluate ); } );
 }
 
 } /* namespace detail */
@@ -198,6 +207,7 @@ void simulate_gates( Ntk const& ntk, node_map<SimulationType, Ntk>& node_to_valu
  * - `get_constant`
  * - `constant_value`
  * - `get_node`
+ * - `is_ci`
  * - `is_complemented`
  * - `compute`
  *
@@ -241,6 +251,7 @@ simulate_sequential_result<SimulationType> simulate_sequential( Ntk const& ntk, 
   static_assert( has_get_constant_v<Ntk>, "Ntk does not implement the get_constant method" );
   static_assert( has_constant_value_v<Ntk>, "Ntk does not implement the constant_value method" );
   static_assert( has_get_node_v<Ntk>, "Ntk does not implement the get_node method" );
+  static_assert( has_is_ci_v<Ntk>, "Ntk does not implement the is_ci method" );
   static_assert( has_is_complemented_v<Ntk>, "Ntk does not implement the is_complemented method" );
   static_assert( has_compute_v<Ntk, SimulationType>, "Ntk does not implement the compute method for SimulationType" );
 

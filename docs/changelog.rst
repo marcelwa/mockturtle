@@ -45,6 +45,7 @@ v0.4 (not yet released)
     - XAG balancing (`xag_balance`) `#627 <https://github.com/lsils/mockturtle/pull/627>`_
     - XAG resubstitution (`xag_resubstitution`) `#658 <https://github.com/lsils/mockturtle/pull/658>`_
     - Cycle-accurate simulation of sequential networks (`simulate_sequential`) `#708 <https://github.com/lsils/mockturtle/pull/708>`_
+    - Simulate networks whose gates precede their fanins in index order or whose outputs refer to dead nodes (`simulate`, `simulate_nodes`, `simulate_buffered`, `simulate_sequential`)
 * I/O:
     - Write gates to GENLIB file (`write_genlib`) `#606 <https://github.com/lsils/mockturtle/pull/606>`_
 * Views:
