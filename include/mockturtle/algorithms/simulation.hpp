@@ -500,6 +500,113 @@ private:
   uint32_t packed_patterns;
 };
 
+namespace detail
+{
+
+/*! \brief Computes the value of a gate from the values of its fanins. */
+template<class SimulationType, class Ntk, class Container>
+SimulationType simulate_gate( Ntk const& ntk, node<Ntk> const& n, Container& node_to_value )
+{
+  std::vector<SimulationType> fanin_values( ntk.fanin_size( n ) );
+  auto const fanin_fun = [&]( auto const& f, auto i ) {
+    fanin_values[i] = node_to_value[ntk.get_node( f )];
+  };
+
+  if constexpr ( is_crossed_network_type_v<Ntk> )
+  {
+    ntk.foreach_fanin_ignore_crossings( n, fanin_fun );
+  }
+  else
+  {
+    ntk.foreach_fanin( n, fanin_fun );
+  }
+  return ntk.compute( n, fanin_values.begin(), fanin_values.end() );
+}
+
+/*! \brief Simulates `root` after all nodes in its transitive fanin that have no value yet.
+ *
+ * Combinational inputs without a value, e.g., register outputs, are not simulated.
+ * The network is only read; in particular, no traversal state is written.
+ *
+ * \param stack Empty working memory, which callers reuse to avoid an allocation per gate
+ * \param has_value Returns whether a node has a value
+ * \param evaluate Computes the value of a node, after which `has_value` must hold for it
+ */
+template<class Ntk, class HasValue, class Evaluate>
+void simulate_cone( Ntk const& ntk, node<Ntk> const& root, std::vector<node<Ntk>>& stack, HasValue const& has_value, Evaluate const& evaluate )
+{
+  auto const is_pending = [&]( auto const& n ) { return !has_value( n ) && !ntk.is_ci( n ); };
+
+  if ( !is_pending( root ) )
+  {
+    return;
+  }
+
+  stack.push_back( root );
+  while ( !stack.empty() )
+  {
+    auto const n = stack.back();
+    /* a node is stacked once for each of its fanouts that waits for it */
+    if ( has_value( n ) )
+    {
+      stack.pop_back();
+      continue;
+    }
+
+    auto const num_stacked = stack.size();
+    auto const fanin_fun = [&]( auto const& f ) {
+      if ( is_pending( ntk.get_node( f ) ) )
+      {
+        stack.push_back( ntk.get_node( f ) );
+      }
+    };
+    if constexpr ( is_crossed_network_type_v<Ntk> )
+    {
+      ntk.foreach_fanin_ignore_crossings( n, fanin_fun );
+    }
+    else
+    {
+      ntk.foreach_fanin( n, fanin_fun );
+    }
+
+    if ( stack.size() == num_stacked )
+    {
+      evaluate( n );
+      stack.pop_back();
+    }
+  }
+}
+
+/*! \brief Simulates all gates, each after its fanins, whatever the node indices are.
+ *
+ * This includes dead nodes that a gate or a primary output still refers to.
+ * See `simulate_cone` for the parameters.
+ */
+template<class Ntk, class HasValue, class Evaluate>
+void simulate_gates( Ntk const& ntk, HasValue const& has_value, Evaluate const& evaluate )
+{
+  std::vector<node<Ntk>> stack;
+  auto const visit = [&]( auto const& n ) {
+    // skip crossings
+    if constexpr ( has_is_crossing_v<Ntk> )
+    {
+      if ( ntk.is_crossing( n ) )
+      {
+        return;
+      }
+    }
+    simulate_cone( ntk, n, stack, has_value, evaluate );
+  };
+
+  ntk.foreach_gate( visit );
+  if constexpr ( has_foreach_po_v<Ntk> )
+  {
+    ntk.foreach_po( [&]( auto const& f ) { visit( ntk.get_node( f ) ); } );
+  }
+}
+
+} // namespace detail
+
 /*! \brief Simulates a network with a generic simulator.
  *
  * This is a generic simulation algorithm that can simulate arbitrary values.
@@ -515,7 +622,8 @@ private:
  * input based on its index, and `compute_not` to invert a simulation value.
  *
  * This method returns a map that maps each node to its computed simulation
- * value.
+ * value.  Gates may precede their fanins in index order, and dead nodes are
+ * simulated if a gate or a primary output still refers to them.
  *
  * **Required network functions:**
  * - `foreach_po`
@@ -524,7 +632,9 @@ private:
  * - `get_node`
  * - `foreach_pi`
  * - `foreach_gate`
+ * - `foreach_fanin`
  * - `fanin_size`
+ * - `is_ci`
  * - `num_pos`
  * - `compute<SimulationType>`
  *
@@ -542,6 +652,7 @@ node_map<SimulationType, Ntk> simulate_nodes( Ntk const& ntk, Simulator const& s
   static_assert( has_foreach_gate_v<Ntk>, "Ntk does not implement the foreach_gate method" );
   static_assert( has_foreach_fanin_v<Ntk>, "Ntk does not implement the foreach_fanin method" );
   static_assert( has_fanin_size_v<Ntk>, "Ntk does not implement the fanin_size method" );
+  static_assert( has_is_ci_v<Ntk>, "Ntk does not implement the is_ci method" );
   static_assert( has_num_pos_v<Ntk>, "Ntk does not implement the num_pos method" );
   static_assert( has_compute_v<Ntk, SimulationType>, "Ntk does not implement the compute method for SimulationType" );
 
@@ -556,31 +667,19 @@ node_map<SimulationType, Ntk> simulate_nodes( Ntk const& ntk, Simulator const& s
     node_to_value[n] = sim.compute_pi( i );
   } );
 
-  ntk.foreach_gate( [&]( auto const& n ) {
-    // skip crossings
-    if constexpr ( has_is_crossing_v<Ntk> )
-    {
-      if ( ntk.is_crossing( n ) )
-      {
-        return;
-      }
-    }
+  std::vector<bool> has_value( ntk.size() );
+  auto const mark = [&]( auto const& n ) { has_value[ntk.node_to_index( n )] = true; };
+  mark( ntk.get_node( ntk.get_constant( false ) ) );
+  mark( ntk.get_node( ntk.get_constant( true ) ) );
+  ntk.foreach_pi( mark );
 
-    std::vector<SimulationType> fanin_values( ntk.fanin_size( n ) );
-    auto const fanin_fun = [&]( auto const& f, auto i ) {
-      fanin_values[i] = node_to_value[f];
-    };
-
-    if constexpr ( is_crossed_network_type_v<Ntk> )
-    {
-      ntk.foreach_fanin_ignore_crossings( n, fanin_fun );
-    }
-    else
-    {
-      ntk.foreach_fanin( n, fanin_fun );
-    }
-    node_to_value[n] = ntk.compute( n, fanin_values.begin(), fanin_values.end() );
-  } );
+  detail::simulate_gates(
+      ntk,
+      [&]( auto const& n ) { return has_value[ntk.node_to_index( n )]; },
+      [&]( auto const& n ) {
+        node_to_value[n] = detail::simulate_gate<SimulationType>( ntk, n, node_to_value );
+        mark( n );
+      } );
 
   return node_to_value;
 }
@@ -599,6 +698,7 @@ void simulate_nodes_with_node_map( Ntk const& ntk, Container& node_to_value, Sim
   static_assert( has_foreach_gate_v<Ntk>, "Ntk does not implement the foreach_gate method" );
   static_assert( has_foreach_fanin_v<Ntk>, "Ntk does not implement the foreach_fanin method" );
   static_assert( has_fanin_size_v<Ntk>, "Ntk does not implement the fanin_size method" );
+  static_assert( has_is_ci_v<Ntk>, "Ntk does not implement the is_ci method" );
   static_assert( has_num_pos_v<Ntk>, "Ntk does not implement the num_pos method" );
   static_assert( has_compute_v<Ntk, SimulationType>, "Ntk does not implement the compute method for SimulationType" );
 
@@ -624,35 +724,10 @@ void simulate_nodes_with_node_map( Ntk const& ntk, Container& node_to_value, Sim
   } );
 
   /* gates */
-  ntk.foreach_gate( [&]( auto const& n ) {
-    // skip crossings
-    if constexpr ( has_is_crossing_v<Ntk> )
-    {
-      if ( ntk.is_crossing( n ) )
-      {
-        return;
-      }
-    }
-
-    if ( !node_to_value.has( n ) )
-    {
-      std::vector<SimulationType> fanin_values( ntk.fanin_size( n ) );
-      auto const fanin_fun = [&]( auto const& f, auto i ) {
-        fanin_values[i] = node_to_value[ntk.get_node( f )];
-      };
-
-      if constexpr ( is_crossed_network_type_v<Ntk> )
-      {
-        ntk.foreach_fanin_ignore_crossings( n, fanin_fun );
-      }
-      else
-      {
-        ntk.foreach_fanin( n, fanin_fun );
-      }
-
-      node_to_value[n] = ntk.compute( n, fanin_values.begin(), fanin_values.end() );
-    }
-  } );
+  simulate_gates(
+      ntk,
+      [&]( auto const& n ) { return node_to_value.has( n ); },
+      [&]( auto const& n ) { node_to_value[n] = simulate_gate<SimulationType>( ntk, n, node_to_value ); } );
 }
 
 } // namespace detail
@@ -672,7 +747,8 @@ void simulate_nodes_with_node_map( Ntk const& ntk, Container& node_to_value, Sim
  * input based on its index, and `compute_not` to invert a simulation value.
  *
  * This method returns a map that maps each node to its computed simulation
- * value.
+ * value.  Gates may precede their fanins in index order, and dead nodes are
+ * simulated if a gate or a primary output still refers to them.
  *
  * **Required network functions:**
  * - `foreach_po`
@@ -681,7 +757,9 @@ void simulate_nodes_with_node_map( Ntk const& ntk, Container& node_to_value, Sim
  * - `get_node`
  * - `foreach_pi`
  * - `foreach_gate`
+ * - `foreach_fanin`
  * - `fanin_size`
+ * - `is_ci`
  * - `num_pos`
  * - `compute<SimulationType>`
  *
@@ -915,9 +993,8 @@ std::vector<SimulationType> simulate( Ntk const& ntk, Simulator const& sim = Sim
 
 /*! \brief Simulates a buffered network
  *
- * The implementation is only slightly different from `simulate` by
- * replacing `foreach_gate` with `foreach_node` and checking `fanin_size`
- * because buffers are not counted as gates but still need to be simulated.
+ * Buffers are not counted as gates, but they are simulated as part of the
+ * transitive fanin of the gates and the primary outputs.
  */
 template<uint32_t NumPIs, class Ntk>
 std::vector<kitty::static_truth_table<NumPIs>> simulate_buffered( Ntk const& ntk )
@@ -926,57 +1003,7 @@ std::vector<kitty::static_truth_table<NumPIs>> simulate_buffered( Ntk const& ntk
   static_assert( has_compute_v<Ntk, kitty::static_truth_table<NumPIs>>, "Ntk does not implement the compute function for static_truth_table" );
   assert( ntk.num_pis() == NumPIs );
 
-  default_simulator<kitty::static_truth_table<NumPIs>> sim;
-  node_map<kitty::static_truth_table<NumPIs>, Ntk> node_to_value( ntk );
-  node_to_value[ntk.get_node( ntk.get_constant( false ) )] = sim.compute_constant( ntk.constant_value( ntk.get_node( ntk.get_constant( false ) ) ) );
-  if ( ntk.get_node( ntk.get_constant( false ) ) != ntk.get_node( ntk.get_constant( true ) ) )
-  {
-    node_to_value[ntk.get_node( ntk.get_constant( true ) )] = sim.compute_constant( ntk.constant_value( ntk.get_node( ntk.get_constant( true ) ) ) );
-  }
-  ntk.foreach_pi( [&]( auto const& n, auto i ) {
-    node_to_value[n] = sim.compute_pi( i );
-  } );
-  ntk.foreach_node( [&]( auto const& n ) {
-    // skip crossings
-    if constexpr ( has_is_crossing_v<Ntk> )
-    {
-      if ( ntk.is_crossing( n ) )
-      {
-        return;
-      }
-    }
-
-    if ( ntk.fanin_size( n ) > 0 )
-    {
-      std::vector<kitty::static_truth_table<NumPIs>> fanin_values( ntk.fanin_size( n ) );
-      auto const fanin_fun = [&]( auto const& f, auto i ) {
-        fanin_values[i] = node_to_value[f];
-      };
-
-      if constexpr ( is_crossed_network_type_v<Ntk> )
-      {
-        ntk.foreach_fanin_ignore_crossings( n, fanin_fun );
-      }
-      else
-      {
-        ntk.foreach_fanin( n, fanin_fun );
-      }
-      node_to_value[n] = ntk.compute( n, fanin_values.begin(), fanin_values.end() );
-    }
-  } );
-
-  std::vector<kitty::static_truth_table<NumPIs>> po_values( ntk.num_pos() );
-  ntk.foreach_po( [&]( auto const& f, auto i ) {
-    if ( ntk.is_complemented( f ) )
-    {
-      po_values[i] = sim.compute_not( node_to_value[f] );
-    }
-    else
-    {
-      po_values[i] = node_to_value[f];
-    }
-  } );
-  return po_values;
+  return simulate<kitty::static_truth_table<NumPIs>>( ntk );
 }
 
 } // namespace mockturtle

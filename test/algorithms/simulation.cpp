@@ -2,6 +2,7 @@
 
 #include <mockturtle/algorithms/simulation.hpp>
 #include <mockturtle/networks/aig.hpp>
+#include <mockturtle/networks/mig.hpp>
 #include <mockturtle/networks/xag.hpp>
 
 #include <kitty/static_truth_table.hpp>
@@ -306,4 +307,90 @@ TEST_CASE( "Bit packing", "[simulation]" )
   CHECK( ( sim.compute_pi( 2 )._bits[0] & 0x0f ) == 0x0d ); /* x2 = xxx1101 -> x1101 */
   CHECK( ( sim.compute_pi( 3 )._bits[0] & 0x0f ) == 0x0d ); /* x3 = xx1x101 -> x1101 */
   CHECK( ( sim.compute_pi( 4 )._bits[0] & 0x1f ) == 0x1d ); /* x4 = x1x1101 -> 11101 */
+}
+
+TEST_CASE( "Simulate gates that precede their fanins", "[simulation]" )
+{
+  xag_network xag;
+  const auto a = xag.create_pi();
+  const auto b = xag.create_pi();
+  const auto c = xag.create_pi();
+  const auto t = xag.create_and( a, b );
+  const auto g = xag.create_and( t, c );
+  const auto h = xag.create_and( g, !a );
+  xag.create_po( g );
+  xag.create_po( !h );
+  const auto x = xag.create_xor( a, b );
+  xag.substitute_node( xag.get_node( t ), x );
+  REQUIRE( xag.is_dead( xag.get_node( t ) ) );
+  REQUIRE( xag.node_to_index( xag.get_node( g ) ) < xag.node_to_index( xag.get_node( x ) ) );
+
+  /* a = 10101010, b = 11001100, c = 11110000 */
+  const auto tts = simulate<kitty::static_truth_table<3u>>( xag );
+  CHECK( tts[0]._bits == 0x60 ); /* (a ^ b) & c = 01100000 */
+  CHECK( tts[1]._bits == 0xbf ); /* !((a ^ b) & c & !a) = 10111111 */
+
+  const default_simulator<kitty::dynamic_truth_table> sim( 3 );
+  const auto dynamic_tts = simulate<kitty::dynamic_truth_table>( xag, sim );
+  CHECK( dynamic_tts[0].num_vars() == 3u );
+  CHECK( dynamic_tts[0]._bits[0] == 0x60 );
+  CHECK( dynamic_tts[1]._bits[0] == 0xbf );
+
+  CHECK( simulate<bool>( xag, default_simulator<bool>( { true, false, true } ) ) == std::vector<bool>{ true, true } );
+  CHECK( simulate<bool>( xag, default_simulator<bool>( { false, true, true } ) ) == std::vector<bool>{ true, false } );
+
+  unordered_node_map<kitty::dynamic_truth_table, xag_network> unordered_values( xag );
+  simulate_nodes<kitty::dynamic_truth_table>( xag, unordered_values, sim );
+  CHECK( unordered_values[g]._bits[0] == 0x60 );
+  CHECK( unordered_values[h]._bits[0] == 0x40 );
+
+  incomplete_node_map<kitty::dynamic_truth_table, xag_network> incomplete_values( xag );
+  simulate_nodes<kitty::dynamic_truth_table>( xag, incomplete_values, sim );
+  CHECK( incomplete_values[g]._bits[0] == 0x60 );
+  CHECK( incomplete_values[h]._bits[0] == 0x40 );
+
+  /* a pre-defined value is kept, although its node comes last */
+  unordered_values.reset();
+  unordered_values[x] = ~kitty::dynamic_truth_table( 3 );
+  simulate_nodes<kitty::dynamic_truth_table>( xag, unordered_values, sim );
+  CHECK( unordered_values[x]._bits[0] == 0xff );
+  CHECK( unordered_values[g]._bits[0] == 0xf0 );
+  CHECK( unordered_values[h]._bits[0] == 0x50 );
+
+  mig_network mig;
+  {
+    const auto a = mig.create_pi();
+    const auto b = mig.create_pi();
+    const auto c = mig.create_pi();
+    const auto t = mig.create_and( a, b );
+    mig.create_po( mig.create_maj( t, !b, c ) );
+    mig.substitute_node( mig.get_node( t ), mig.create_or( a, c ) );
+  }
+  CHECK( simulate<kitty::static_truth_table<3u>>( mig )[0]._bits == 0xf2 ); /* <(a | c) !b c> = 11110010 */
+}
+
+TEST_CASE( "Simulate an output that refers to a dead node", "[simulation]" )
+{
+  aig_network aig;
+  const auto a = aig.create_pi();
+  const auto b = aig.create_pi();
+  const auto c = aig.create_pi();
+  const auto t = aig.create_and( a, b );
+  const auto g = aig.create_and( t, c );
+  aig.take_out_node( aig.get_node( g ) );
+  aig.create_po( !g );
+  aig.create_po( aig.create_and( a, !c ) );
+  REQUIRE( aig.is_dead( aig.get_node( t ) ) );
+  REQUIRE( aig.is_dead( aig.get_node( g ) ) );
+
+  const auto tts = simulate<kitty::static_truth_table<3u>>( aig );
+  CHECK( tts[0]._bits == 0x7f ); /* !(a & b & c) = 01111111 */
+  CHECK( tts[1]._bits == 0x0a ); /* a & !c = 00001010 */
+
+  const default_simulator<kitty::dynamic_truth_table> sim( 3 );
+  CHECK( simulate<kitty::dynamic_truth_table>( aig, sim )[0]._bits[0] == 0x7f );
+
+  unordered_node_map<kitty::dynamic_truth_table, aig_network> node_to_value( aig );
+  simulate_nodes<kitty::dynamic_truth_table>( aig, node_to_value, sim );
+  CHECK( node_to_value[g]._bits[0] == 0x80 );
 }

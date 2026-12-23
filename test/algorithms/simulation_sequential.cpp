@@ -281,3 +281,26 @@ TEST_CASE( "the state trace records what a register held during its cycle", "[si
   /* the last input latched but never read out */
   CHECK( result.final_state()[0] == true );
 }
+
+TEST_CASE( "simulate registers behind gates that precede their fanins", "[simulation_sequential]" )
+{
+  sequential<aig_network> aig;
+  auto const en = aig.create_pi();
+  auto const state = aig.create_ro();
+  auto const t = aig.create_and( en, state );
+  auto const next = aig.create_and( t, en );
+  aig.create_po( state );
+  aig.create_ri( next );
+  /* the next state becomes (en & !state) & en, whose first fanin is created last */
+  auto const toggled = aig.create_and( en, !state );
+  aig.substitute_node( aig.get_node( t ), toggled );
+  REQUIRE( aig.node_to_index( aig.get_node( next ) ) < aig.node_to_index( aig.get_node( toggled ) ) );
+
+  mockturtle::register_t reg;
+  reg.init = register_init::zero;
+  aig.set_register( 0, reg );
+
+  auto const result = simulate_sequential<bool>( aig, 6, stimulus_simulator( { { true }, { true }, { false }, { true }, { true }, { true } } ) );
+  CHECK( trace_of( result ) == "010010" );
+  CHECK( result.final_state() == std::vector<bool>{ true } );
+}
