@@ -1,10 +1,15 @@
 #include <catch.hpp>
 
+#include <kitty/static_truth_table.hpp>
+#include <mockturtle/algorithms/simulation.hpp>
 #include <mockturtle/io/aiger_reader.hpp>
 #include <mockturtle/io/write_aiger.hpp>
 #include <mockturtle/networks/aig.hpp>
+#include <mockturtle/networks/mig.hpp>
 #include <mockturtle/networks/sequential.hpp>
+#include <mockturtle/views/cut_view.hpp>
 #include <mockturtle/views/names_view.hpp>
+#include <mockturtle/views/topo_view.hpp>
 
 #include <lorina/aiger.hpp>
 
@@ -12,6 +17,7 @@
 #include <fstream>
 #include <iterator>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -312,4 +318,186 @@ TEST_CASE( "write sequential AIG with an undefined register reset", "[write_aige
   CHECK( read_aig.num_registers() == 1u );
   CHECK( read_aig.register_at( 0 ).init != 0u );
   CHECK( read_aig.register_at( 0 ).init != 1u );
+}
+
+namespace
+{
+
+/* writes a network, reads it back, and returns the copy */
+template<typename Ntk>
+Ntk write_and_read( Ntk const& ntk )
+{
+  std::ostringstream out;
+  write_aiger( ntk, out );
+
+  Ntk result;
+  std::istringstream in( out.str() );
+  CHECK( lorina::read_aiger( in, aiger_reader( result ) ) == lorina::return_code::success );
+  return result;
+}
+
+} // namespace
+
+TEST_CASE( "write AIG with an input created after a gate", "[write_aiger]" )
+{
+  aig_network aig;
+  const auto a = aig.create_pi();
+  const auto b = aig.create_pi();
+  const auto f1 = aig.create_and( a, b );
+  const auto c = aig.create_pi();
+  aig.create_po( aig.create_and( f1, !c ) );
+
+  const auto result = write_and_read( aig );
+
+  CHECK( result.num_pis() == 3u );
+  CHECK( result.num_gates() == 2u );
+  CHECK( simulate<kitty::static_truth_table<3u>>( result ) == simulate<kitty::static_truth_table<3u>>( aig ) );
+}
+
+TEST_CASE( "write AIG with dead nodes and gates that precede their fanins", "[write_aiger]" )
+{
+  aig_network aig;
+  const auto a = aig.create_pi();
+  const auto b = aig.create_pi();
+  const auto c = aig.create_pi();
+  const auto f1 = aig.create_and( a, b );
+  const auto f2 = aig.create_and( f1, c );
+  aig.create_po( f2 );
+  aig.substitute_node( aig.get_node( f1 ), aig.create_and( a, !b ) );
+  CHECK( aig.is_dead( aig.get_node( f1 ) ) );
+
+  /* an output may still refer to a dead node */
+  aig.create_po( f1 );
+
+  const auto result = write_and_read( aig );
+
+  CHECK( result.num_gates() == 3u );
+  const auto tts = simulate<kitty::static_truth_table<3u>>( result );
+  CHECK( tts[0]._bits == 0x20 );
+  CHECK( tts[1]._bits == 0x88 );
+}
+
+TEST_CASE( "write AIG with a dangling gate in unchanged order", "[write_aiger]" )
+{
+  aig_network aig;
+  const auto a = aig.create_pi();
+  const auto b = aig.create_pi();
+  aig.create_and( a, b );
+  aig.create_po( aig.create_and( a, !b ) );
+
+  std::ostringstream out;
+  write_aiger( aig, out );
+
+  CHECK( out.str() == "aig 4 2 0 1 2\n8\n\x02\x02\x03\x03"
+                      "c" );
+}
+
+TEST_CASE( "write sequential AIG with inputs and registers created after a gate", "[write_aiger]" )
+{
+  names_view<sequential<aig_network>> aig;
+  const auto a = aig.create_pi();
+  const auto b = aig.create_pi();
+  const auto f1 = aig.create_and( a, b );
+  const auto c = aig.create_pi();
+  const auto ro0 = aig.create_ro();
+  const auto f2 = aig.create_and( f1, ro0 );
+  const auto ro1 = aig.create_ro();
+  aig.create_po( aig.create_and( f2, !c ) );
+  aig.create_ri( !aig.create_and( f1, ro1 ) );
+  aig.create_ri( ro0 );
+
+  mockturtle::register_t reg;
+  reg.init = register_init::one;
+  aig.set_register( 1, reg );
+
+  aig.set_name( f1, "f1" );
+  aig.set_name( c, "c" );
+  aig.set_name( ro1, "ro1" );
+  aig.set_output_name( 0, "y" );
+
+  const auto result = write_and_read( aig );
+
+  CHECK( result.num_pis() == 3u );
+  CHECK( result.num_pos() == 1u );
+  CHECK( result.num_registers() == 2u );
+  CHECK( result.register_at( 1 ).init == register_init::one );
+  /* the combinational part has the register outputs and inputs as further PIs and POs */
+  CHECK( simulate<kitty::static_truth_table<5u>>( aig_network( result._storage ) ) == simulate<kitty::static_truth_table<5u>>( aig_network( aig._storage ) ) );
+
+  CHECK( !result.has_name( result.make_signal( result.pi_at( 0 ) ) ) );
+  CHECK( result.get_name( result.make_signal( result.pi_at( 2 ) ) ) == "c" );
+  CHECK( result.get_name( result.make_signal( result.ro_at( 1 ) ) ) == "ro1" );
+  CHECK( result.get_output_name( 0 ) == "y" );
+}
+
+TEST_CASE( "write long names into the AIGER symbol table", "[write_aiger]" )
+{
+  std::string const name( 5000u, 'x' );
+  names_view<aig_network> aig;
+  const auto a = aig.create_pi( name );
+  aig.create_po( a, name );
+
+  const auto result = write_and_read( aig );
+
+  CHECK( result.get_name( result.make_signal( result.pi_at( 0 ) ) ) == name );
+  CHECK( result.get_output_name( 0 ) == name );
+}
+
+TEST_CASE( "refuse networks that AIGER cannot represent", "[write_aiger]" )
+{
+  std::ostringstream out;
+
+  sequential<aig_network> unpaired;
+  unpaired.create_po( unpaired.create_ro() );
+  CHECK_THROWS_AS( write_aiger( unpaired, out ), std::invalid_argument );
+
+  for ( auto const& name : { std::string( "a\nb" ), std::string( "a\rb" ), std::string( "a\0b", 3u ) } )
+  {
+    names_view<aig_network> input, output;
+    input.create_pi( name );
+    output.create_po( output.create_pi(), name );
+    CHECK_THROWS_AS( write_aiger( input, out ), std::invalid_argument );
+    CHECK_THROWS_AS( write_aiger( output, out ), std::invalid_argument );
+  }
+
+  mig_network mig;
+  mig.create_po( mig.create_maj( mig.create_pi(), mig.create_pi(), mig.create_pi() ) );
+  CHECK_THROWS_AS( write_aiger( mig, out ), std::invalid_argument );
+
+  CHECK( out.str().empty() );
+}
+
+TEST_CASE( "write a single output cone of a sequential AIG", "[write_aiger]" )
+{
+  sequential<aig_network> aig;
+  const auto a = aig.create_pi();
+  const auto b = aig.create_pi();
+  const auto f1 = aig.create_and( a, b );
+  aig.create_po( f1 );
+  aig.create_po( a );
+
+  std::ostringstream out;
+  write_aiger( topo_view( aig, f1 ), out );
+
+  CHECK( out.str() == "aig 3 2 0 1 1\n6\n\x02\x02"
+                      "c" );
+}
+
+TEST_CASE( "keep an existing file if a network cannot be written", "[write_aiger]" )
+{
+  aig_network aig;
+  const auto a = aig.create_pi();
+  const auto b = aig.create_pi();
+  const auto c = aig.create_pi();
+  const auto root = aig.create_and( aig.create_and( a, b ), c );
+
+  std::string const filename = "write_aiger_keep.aig";
+  std::ofstream( filename ) << "content";
+  /* the leaves do not cover the root */
+  CHECK_THROWS_AS( write_aiger( cut_view<aig_network>( aig, std::vector<aig_network::signal>{ a, b }, root ), filename ), std::invalid_argument );
+
+  std::string content;
+  std::ifstream( filename ) >> content;
+  CHECK( std::remove( filename.c_str() ) == 0 );
+  CHECK( content == "content" );
 }

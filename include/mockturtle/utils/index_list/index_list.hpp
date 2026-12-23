@@ -35,6 +35,7 @@
 #pragma once
 
 #include "../../traits.hpp"
+#include "../topological_literals.hpp"
 
 #include <fmt/format.h>
 
@@ -333,6 +334,9 @@ private:
 /*! \brief Generates a mig_index_list from a network
  *
  * The function requires `ntk` to consist of majority gates.
+ * Gates are listed in topological order, whatever the node indices are.
+ * Throws `std::invalid_argument` if a gate or an output depends on a node that is
+ * neither a gate nor a primary input, e.g., a register output.
  *
  * **Required network functions:**
  * - `foreach_fanin`
@@ -340,8 +344,6 @@ private:
  * - `get_node`
  * - `is_complemented`
  * - `is_maj`
- * - `node_to_index`
- * - `num_gates`
  * - `num_pis`
  * - `num_pos`
  *
@@ -357,52 +359,35 @@ void encode( mig_index_list& indices, Ntk const& ntk )
   static_assert( has_get_node_v<Ntk>, "Ntk does not implement the get_node method" );
   static_assert( has_is_complemented_v<Ntk>, "Ntk does not implement the is_complemented method" );
   static_assert( has_is_maj_v<Ntk>, "Ntk does not implement the is_maj method" );
-  static_assert( has_node_to_index_v<Ntk>, "Ntk does not implement the node_to_index method" );
-  static_assert( has_num_gates_v<Ntk>, "Ntk does not implement the num_gates method" );
   static_assert( has_num_pis_v<Ntk>, "Ntk does not implement the num_pis method" );
   static_assert( has_num_pos_v<Ntk>, "Ntk does not implement the num_pos method" );
 
   using node = typename Ntk::node;
   using signal = typename Ntk::signal;
 
-  ntk.foreach_pi( [&]( node const& n, uint64_t index ) {
-    if ( ntk.node_to_index( n ) != index + 1 )
-    {
-      fmt::print( "[e] network is not in normalized index order (violated by PI {})\n", index + 1 );
-      std::abort();
-    }
-  } );
+  detail::topological_literals<Ntk> const literals( ntk );
 
   /* inputs */
   indices.add_inputs( ntk.num_pis() );
 
   /* gates */
-  ntk.foreach_gate( [&]( node const& n, uint64_t index ) {
+  for ( node const& n : literals.gates() )
+  {
     assert( ntk.is_maj( n ) );
-    if ( ntk.node_to_index( n ) != ntk.num_pis() + index + 1 )
-    {
-      fmt::print( "[e] network is not in normalized index order (violated by node {})\n", ntk.node_to_index( n ) );
-      std::abort();
-    }
 
     std::array<uint32_t, 3u> lits;
     ntk.foreach_fanin( n, [&]( signal const& fi, uint64_t index ) {
-      if ( ntk.node_to_index( ntk.get_node( fi ) ) > ntk.node_to_index( n ) )
-      {
-        fmt::print( "[e] node {} not in topological order\n", ntk.node_to_index( n ) );
-        std::abort();
-      }
-      lits[index] = 2 * ntk.node_to_index( ntk.get_node( fi ) ) + ntk.is_complemented( fi );
+      lits[index] = literals[fi];
     } );
     indices.add_maj( lits[0u], lits[1u], lits[2u] );
-  } );
+  }
 
   /* outputs */
   ntk.foreach_po( [&]( signal const& f ) {
-    indices.add_output( 2 * ntk.node_to_index( ntk.get_node( f ) ) + ntk.is_complemented( f ) );
+    indices.add_output( literals[f] );
   } );
 
-  assert( indices.size() == 1u + 3u * ntk.num_gates() + ntk.num_pos() );
+  assert( indices.size() == 1u + 3u * literals.gates().size() + ntk.num_pos() );
 }
 
 /*! \brief Inserts a mig_index_list into an existing network
@@ -734,6 +719,9 @@ using large_xag_index_list = xag_index_list<true>;
 /*! \brief Generates a xag_index_list from a network
  *
  * The function requires `ntk` to consist of XOR and AND gates.
+ * Gates are listed in topological order, whatever the node indices are.
+ * Throws `std::invalid_argument` if a gate or an output depends on a node that is
+ * neither a gate nor a primary input, e.g., a register output.
  *
  * **Required network functions:**
  * - `foreach_fanin`
@@ -742,8 +730,6 @@ using large_xag_index_list = xag_index_list<true>;
  * - `is_and`
  * - `is_complemented`
  * - `is_xor`
- * - `node_to_index`
- * - `num_gates`
  * - `num_pis`
  * - `num_pos`
  *
@@ -760,42 +746,25 @@ void encode( xag_index_list<separate_header>& indices, Ntk const& ntk )
   static_assert( has_get_node_v<Ntk>, "Ntk does not implement the get_node method" );
   static_assert( has_is_complemented_v<Ntk>, "Ntk does not implement the is_complemented method" );
   static_assert( has_is_xor_v<Ntk>, "Ntk does not implement the is_xor method" );
-  static_assert( has_node_to_index_v<Ntk>, "Ntk does not implement the node_to_index method" );
-  static_assert( has_num_gates_v<Ntk>, "Ntk does not implement the num_gates method" );
   static_assert( has_num_pis_v<Ntk>, "Ntk does not implement the num_pis method" );
   static_assert( has_num_pos_v<Ntk>, "Ntk does not implement the num_pos method" );
 
   using node = typename Ntk::node;
   using signal = typename Ntk::signal;
 
-  ntk.foreach_pi( [&]( node const& n, uint64_t index ) {
-    if ( ntk.node_to_index( n ) != index + 1 )
-    {
-      fmt::print( "[e] network is not in normalized index order (violated by PI {})\n", index + 1 );
-      std::abort();
-    }
-  } );
+  detail::topological_literals<Ntk> const literals( ntk );
 
   /* inputs */
   indices.add_inputs( ntk.num_pis() );
 
   /* gates */
-  ntk.foreach_gate( [&]( node const& n, uint64_t index ) {
+  for ( node const& n : literals.gates() )
+  {
     assert( ntk.is_and( n ) || ntk.is_xor( n ) );
-    if ( ntk.node_to_index( n ) != ntk.num_pis() + index + 1 )
-    {
-      fmt::print( "[e] network is not in normalized index order (violated by node {})\n", ntk.node_to_index( n ) );
-      std::abort();
-    }
 
     std::array<uint32_t, 2u> lits;
     ntk.foreach_fanin( n, [&]( signal const& fi, uint64_t index ) {
-      if ( ntk.node_to_index( ntk.get_node( fi ) ) > ntk.node_to_index( n ) )
-      {
-        fmt::print( "[e] node {} not in topological order\n", ntk.node_to_index( n ) );
-        std::abort();
-      }
-      lits[index] = 2 * ntk.node_to_index( ntk.get_node( fi ) ) + ntk.is_complemented( fi );
+      lits[index] = literals[fi];
     } );
 
     if ( ntk.is_and( n ) )
@@ -806,20 +775,20 @@ void encode( xag_index_list<separate_header>& indices, Ntk const& ntk )
     {
       indices.add_xor( lits[0u], lits[1u] );
     }
-  } );
+  }
 
   /* outputs */
   ntk.foreach_po( [&]( signal const& f ) {
-    indices.add_output( 2 * ntk.node_to_index( ntk.get_node( f ) ) + ntk.is_complemented( f ) );
+    indices.add_output( literals[f] );
   } );
 
   if constexpr ( separate_header )
   {
-    assert( indices.size() == 3u + 2u * ntk.num_gates() + ntk.num_pos() );
+    assert( indices.size() == 3u + 2u * literals.gates().size() + ntk.num_pos() );
   }
   else
   {
-    assert( indices.size() == 1u + 2u * ntk.num_gates() + ntk.num_pos() );
+    assert( indices.size() == 1u + 2u * literals.gates().size() + ntk.num_pos() );
   }
 }
 

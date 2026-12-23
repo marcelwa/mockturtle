@@ -350,3 +350,39 @@ TEST_CASE( "cleanup crossed network", "[cleanup]" )
   CHECK( crossed_simulation[1] == cleaned_crossed_simulation[1] );
   CHECK( crossed_simulation[2] == cleaned_crossed_simulation[2] );
 }
+
+TEST_CASE( "cleanup keeps input names when a named gate collapses onto an input", "[cleanup]" )
+{
+  names_view<aig_network> aig;
+  {
+    auto const a = aig.create_pi( "a" );
+    auto const b = aig.create_pi();
+    auto const f = aig.create_and( a, b );
+    aig.set_name( f, "f" );
+    aig.create_po( f );
+    auto const g = aig.create_and( !a, b );
+    aig.set_name( g, "g" );
+    aig.create_po( g );
+    aig.substitute_node_no_restrash( aig.get_node( b ), aig.get_constant( true ) );
+  }
+
+  auto const cleaned_aig = cleanup_dangling( aig );
+  CHECK( cleaned_aig.num_gates() == 0u );
+  CHECK( cleaned_aig.get_name( cleaned_aig.make_signal( cleaned_aig.pi_at( 0 ) ) ) == "a" );
+  CHECK( cleaned_aig.get_name( !cleaned_aig.make_signal( cleaned_aig.pi_at( 0 ) ) ) == "g" );
+
+  names_view<klut_network> klut;
+  {
+    auto const a = klut.create_pi( "a" );
+    auto const b = klut.create_pi();
+    kitty::dynamic_truth_table tt( 2u );
+    kitty::create_nth_var( tt, 0u );
+    auto const f = klut.create_node( { a, b }, tt );
+    klut.set_name( f, "f" );
+    klut.create_po( f );
+  }
+
+  auto const cleaned_klut = cleanup_luts( klut );
+  CHECK( cleaned_klut.num_gates() == 0u );
+  CHECK( cleaned_klut.get_name( cleaned_klut.make_signal( cleaned_klut.pi_at( 0 ) ) ) == "a" );
+}
