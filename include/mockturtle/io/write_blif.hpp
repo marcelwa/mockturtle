@@ -37,6 +37,7 @@
 
 #include "../networks/sequential.hpp"
 #include "../traits.hpp"
+#include "../utils/node_map.hpp"
 #include "../views/topo_view.hpp"
 
 #include <kitty/constructors.hpp>
@@ -46,9 +47,15 @@
 
 #include <fmt/format.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <fstream>
 #include <iostream>
+#include <stdexcept>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 namespace mockturtle
 {
@@ -88,9 +95,267 @@ struct write_blif_params
   uint32_t rename_ri_using_node = 0u;
 };
 
+namespace detail
+{
+
+/* Assigns every node and combinational output the name it has in the BLIF file.
+ *
+ * BLIF connects signals by name, so distinct signals must not share one. Names from a `names_view`
+ * take precedence over generated names. A gate without a name takes the name of a primary output
+ * that it drives, which saves the buffer between the two.
+ */
+template<class Ntk>
+struct blif_names
+{
+  using node = typename Ntk::node;
+  using signal = typename Ntk::signal;
+
+  explicit blif_names( Ntk const& ntk, bool rename_ri_using_node )
+      : nodes( ntk )
+  {
+    auto const c0 = ntk.get_constant( false );
+    auto const c1 = ntk.get_constant( true );
+    bool const two_constants = ntk.get_node( c0 ) != ntk.get_node( c1 );
+    nodes[ntk.get_node( c0 )] = "new_n0";
+    drivers.emplace( "new_n0", c0 );
+    if ( two_constants )
+    {
+      nodes[ntk.get_node( c1 )] = "new_n1";
+      drivers.emplace( "new_n1", c1 );
+    }
+
+    uint32_t num_registers{ 0 };
+    if constexpr ( has_num_registers_v<Ntk> )
+    {
+      num_registers = ntk.num_registers();
+    }
+    uint32_t const num_pis = ntk.num_cis() - num_registers;
+    uint32_t const num_pos = ntk.num_cos() - num_registers;
+    outputs.resize( ntk.num_cos() );
+
+    /* names given by the user */
+    if constexpr ( has_has_name_v<Ntk> && has_get_name_v<Ntk> )
+    {
+      ntk.foreach_ci( [&]( auto const& n ) {
+        if ( auto const s = ntk.make_signal( n ); ntk.has_name( s ) )
+        {
+          nodes[n] = define( ntk.get_name( s ), s );
+        }
+      } );
+    }
+    if constexpr ( has_has_output_name_v<Ntk> && has_get_output_name_v<Ntk> )
+    {
+      ntk.foreach_co( [&]( auto const& f, auto index ) {
+        if ( ntk.has_output_name( index ) )
+        {
+          outputs[index] = define( ntk.get_output_name( index ), f );
+        }
+      } );
+    }
+    if constexpr ( has_has_name_v<Ntk> && has_get_name_v<Ntk> )
+    {
+      ntk.foreach_gate( [&]( auto const& n ) {
+        auto const s = ntk.make_signal( n );
+        if ( !ntk.has_name( s ) )
+        {
+          return;
+        }
+        /* names of gates are not part of the interface, so unusable ones are replaced */
+        if ( auto const name = ntk.get_name( s ); is_valid( name ) && drivers.emplace( name, s ).first->second == s )
+        {
+          nodes[n] = name;
+        }
+      } );
+    }
+
+    /* generated names */
+    ntk.foreach_ci( [&]( auto const& n, auto index ) {
+      if ( nodes[n].empty() )
+      {
+        nodes[n] = generate( fmt::format( "{}{}", index < num_pis ? "pi" : "new_n", n ), ntk.make_signal( n ) );
+      }
+    } );
+    ntk.foreach_co( [&]( auto const& f, auto index ) {
+      if ( index < num_pos && outputs[index].empty() )
+      {
+        outputs[index] = generate( fmt::format( "po{}", index ), f );
+      }
+    } );
+    ntk.foreach_co( [&]( auto const& f, auto index ) {
+      auto const n = ntk.get_node( f );
+      if ( index < num_pos && !ntk.is_complemented( f ) && nodes[n].empty() )
+      {
+        nodes[n] = outputs[index];
+      }
+    } );
+    ntk.foreach_gate( [&]( auto const& n ) {
+      if ( nodes[n].empty() )
+      {
+        nodes[n] = generate( fmt::format( "new_n{}", n ), ntk.make_signal( n ) );
+      }
+    } );
+    ntk.foreach_co( [&]( auto const& f, auto index ) {
+      if ( outputs[index].empty() ) /* the signal f is a RI */
+      {
+        outputs[index] = rename_ri_using_node && !ntk.is_complemented( f )
+                             ? nodes[ntk.get_node( f )]
+                             : generate( fmt::format( "li{}", index - num_pos ), f );
+      }
+    } );
+  }
+
+  node_map<std::string, Ntk> nodes;
+  std::vector<std::string> outputs;
+
+private:
+  static bool is_valid( std::string const& name )
+  {
+    return !name.empty() && std::none_of( name.begin(), name.end(), []( char c ) {
+      auto const byte = static_cast<unsigned char>( c );
+      return byte <= 0x20 || byte == 0x7f || c == '#' || c == '\\';
+    } );
+  }
+
+  std::string define( std::string const& name, signal const& driver )
+  {
+    if ( !is_valid( name ) )
+    {
+      throw std::invalid_argument( fmt::format( "invalid BLIF interface name '{}'", name ) );
+    }
+    if ( !( drivers.emplace( name, driver ).first->second == driver ) )
+    {
+      throw std::invalid_argument( fmt::format( "BLIF interface name '{}' has conflicting drivers", name ) );
+    }
+    return name;
+  }
+
+  std::string generate( std::string name, signal const& driver )
+  {
+    while ( !drivers.emplace( name, driver ).second )
+    {
+      name += '_';
+    }
+    return name;
+  }
+
+  std::unordered_map<std::string, signal> drivers;
+};
+
+template<class Ntk>
+void write_blif( Ntk const& ntk, blif_names<Ntk> const& names, std::ostream& os )
+{
+  uint32_t num_latches{ 0 };
+  if constexpr ( has_num_registers_v<Ntk> )
+  {
+    num_latches = ntk.num_registers();
+  }
+
+  topo_view topo_ntk{ ntk };
+  uint32_t const num_pos = topo_ntk.num_cos() - num_latches;
+
+  /* write model */
+  os << ".model top\n";
+
+  /* write inputs */
+  if ( topo_ntk.num_pis() > 0u )
+  {
+    os << ".inputs ";
+    topo_ntk.foreach_ci( [&]( auto const& n, auto index ) {
+      if ( index < topo_ntk.num_cis() - num_latches )
+      {
+        os << names.nodes[n] << ' ';
+      }
+    } );
+    os << "\n";
+  }
+
+  /* write outputs */
+  if ( topo_ntk.num_pos() > 0u )
+  {
+    os << ".outputs ";
+    for ( auto index = 0u; index < num_pos; ++index )
+    {
+      os << names.outputs[index] << ' ';
+    }
+    os << "\n";
+  }
+
+  /* write latches */
+  if constexpr ( has_num_registers_v<Ntk> )
+  {
+    for ( auto i = 0u; i < num_latches; ++i )
+    {
+      register_t const latch_info = topo_ntk.register_at( i );
+      os << fmt::format( ".latch {} {} {} {} {}\n", names.outputs[num_pos + i], names.nodes[topo_ntk.ro_at( i )], latch_info.type, latch_info.control, register_init::sanitize( latch_info.init ) );
+    }
+  }
+
+  /* write constants */
+  os << ".names new_n0\n";
+  os << "0\n";
+
+  if ( topo_ntk.get_node( topo_ntk.get_constant( false ) ) != topo_ntk.get_node( topo_ntk.get_constant( true ) ) )
+  {
+    os << ".names new_n1\n";
+    os << "1\n";
+  }
+
+  /* write nodes */
+  topo_ntk.foreach_node( [&]( auto const& n ) {
+    if ( topo_ntk.is_constant( n ) || topo_ntk.is_ci( n ) )
+      return; /* continue */
+
+    auto const cubes = isop( topo_ntk.node_function( n ) );
+    if ( cubes.empty() ) /* constants */
+    {
+      os << fmt::format( ".names {}\n0\n", names.nodes[n] );
+      return;
+    }
+
+    os << ".names ";
+    topo_ntk.foreach_fanin( n, [&]( auto const& f ) {
+      os << names.nodes[topo_ntk.get_node( f )] << ' ';
+    } );
+    os << names.nodes[n] << '\n';
+
+    for ( auto cube : cubes )
+    {
+      topo_ntk.foreach_fanin( n, [&]( auto const& f, auto index ) {
+        if ( cube.get_mask( index ) && topo_ntk.is_complemented( f ) )
+          cube.flip_bit( index );
+      } );
+
+      cube.print( topo_ntk.fanin_size( n ), os );
+      os << " 1\n";
+    }
+  } );
+
+  /* connect the outputs and register inputs whose name differs from that of their driver */
+  std::unordered_set<std::string> connected;
+  topo_ntk.foreach_co( [&]( auto const& f, auto index ) {
+    auto const& node_name = names.nodes[topo_ntk.get_node( f )];
+    auto const& output_name = names.outputs[index];
+    if ( node_name != output_name && connected.insert( output_name ).second )
+    {
+      os << fmt::format( ".names {} {}\n{} 1\n", node_name, output_name, topo_ntk.is_complemented( f ) ? "0" : "1" );
+    }
+  } );
+
+  os << ".end\n";
+  os << std::flush;
+}
+
+} // namespace detail
+
 /*! \brief Writes network in BLIF format into output stream
  *
  * An overloaded variant exists that writes the network into a file.
+ *
+ * Names from a `names_view` are kept for inputs, outputs, and registers, and for gates as long as
+ * they are unique. Other signals get generated names that differ from all of these.
+ *
+ * Throws `std::invalid_argument` if the name of an input, output, or register cannot be written in
+ * BLIF or belongs to two different signals. `new_n0` and `new_n1` are reserved for the constants.
  *
  * **Required network functions:**
  * - `fanin_size`
@@ -124,292 +389,13 @@ void write_blif( Ntk const& ntk, std::ostream& os, write_blif_params const& ps =
   static_assert( has_node_to_index_v<Ntk>, "Ntk does not implement the node_to_index method" );
   static_assert( has_node_function_v<Ntk>, "Ntk does not implement the node_function method" );
 
-  uint32_t num_latches{ 0 };
-  if constexpr ( has_num_registers_v<Ntk> )
-  {
-    num_latches = ntk.num_registers();
-  }
-
-  topo_view topo_ntk{ ntk };
-  std::unordered_set<std::string> defined_names;
-
-  /* write model */
-  os << ".model top\n";
-
-  /* write inputs */
-  if ( topo_ntk.num_pis() > 0u )
-  {
-    os << ".inputs ";
-    topo_ntk.foreach_ci( [&]( auto const& n, auto index ) {
-      if ( ( ( index + 1 ) <= topo_ntk.num_cis() - num_latches ) )
-      {
-        /* NOTE: the default name MUST be derived from the node itself, not from
-         * `node_to_index`. `topo_view` reimplements `node_to_index` as the position in the
-         * topological order, whereas every other place in this writer (fanin references,
-         * PO bridges) names a node `pi<node>` / `new_n<node>` using the raw node id. When
-         * the network's CI node ids are not contiguous -- which happens for a `klut_network`
-         * produced by `lut_map` -- the two disagree, and the resulting BLIF declares inputs
-         * that nothing reads while referencing inputs that were never declared. ABC ties
-         * those to constant 0 and the netlist is silently wrong. */
-        if constexpr ( has_has_name_v<Ntk> && has_get_name_v<Ntk> )
-        {
-          signal<Ntk> const s = topo_ntk.make_signal( n );
-          std::string const input_name = topo_ntk.has_name( s ) ? topo_ntk.get_name( s ) : fmt::format( "pi{}", topo_ntk.get_node( s ) );
-          os << input_name << ' ';
-          defined_names.insert( input_name ); /* we should not have collision here */
-        }
-        else
-        {
-          std::string const input_name = fmt::format( "pi{}", n );
-          os << input_name << ' ';
-          defined_names.insert( input_name ); /* we should not have collision here */
-        }
-      }
-    } );
-    os << "\n";
-  }
-
-  /* write outputs */
-  if ( topo_ntk.num_pos() > 0u )
-  {
-    os << ".outputs ";
-    topo_ntk.foreach_co( [&]( auto const& f, auto index ) {
-      (void)f;
-      if ( index < topo_ntk.num_cos() - num_latches )
-      {
-        if constexpr ( has_has_output_name_v<Ntk> && has_get_output_name_v<Ntk> )
-        {
-          std::string const output_name = topo_ntk.has_output_name( index ) ? topo_ntk.get_output_name( index ) : fmt::format( "po{}", index );
-          os << output_name << ' ';
-        }
-        else
-        {
-          std::string const output_name = fmt::format( "po{}", index );
-          os << output_name << ' ';
-        }
-      }
-    } );
-    os << "\n";
-  }
-
-  if constexpr ( has_num_registers_v<Ntk> )
-  {
-    if ( num_latches > 0u )
-    {
-      uint32_t latch_idx = 0;
-      topo_ntk.foreach_co( [&]( auto const& f, auto index ) {
-        if ( index >= topo_ntk.num_cos() - num_latches )
-        {
-          os << ".latch ";
-          auto const ro_signal = topo_ntk.make_signal( topo_ntk.ro_at( latch_idx ) );
-          auto const ri_signal = topo_ntk.ri_at( latch_idx );
-          register_t latch_info = topo_ntk.register_at( latch_idx );
-          if constexpr ( has_has_name_v<Ntk> && has_get_name_v<Ntk> )
-          {
-            std::string const node_name = topo_ntk.has_name( ri_signal ) ? 
-                topo_ntk.get_name( ri_signal ) 
-              : fmt::format( "new_n{}", topo_ntk.get_node( ri_signal ) );
-            std::string const latch_name = ps.rename_ri_using_node ? 
-                node_name
-              : fmt::format( "li{}", latch_idx );
-            std::string const ri_name = topo_ntk.has_output_name( index ) ? 
-                topo_ntk.get_output_name( index ) 
-              : latch_name;
-            std::string const ro_name = topo_ntk.has_name( ro_signal ) ? topo_ntk.get_name( ro_signal ) : fmt::format( "new_n{}", topo_ntk.get_node( ro_signal ) );
-            os << fmt::format( "{} {} {} {} {}\n", ri_name, ro_name, latch_info.type, latch_info.control, register_init::sanitize( latch_info.init ) );
-            defined_names.insert( ro_name ); /* we should not have collision here */
-          }
-          else
-          {
-            std::string const ri_name = ps.rename_ri_using_node? 
-                fmt::format( "new_n{}", topo_ntk.get_node( topo_ntk.ri_at( latch_idx ) ) )
-              : fmt::format( "li{}", latch_idx );
-            std::string const ro_name = fmt::format( "new_n{}", topo_ntk.get_node( ro_signal ) );
-            os << fmt::format( "{} {} {} {} {}\n", ri_name, ro_name, latch_info.type, latch_info.control, register_init::sanitize( latch_info.init ) );
-            defined_names.insert( ro_name ); /* we should not have collision here */
-          }
-          latch_idx++;
-        }
-      } );
-    }
-  }
-
-  /* write constants */
-  os << ".names new_n0\n";
-  os << "0\n";
-  defined_names.insert( "new_n0" ); /* we should not have collision here */
-
-  if ( topo_ntk.get_constant( false ) != topo_ntk.get_constant( true ) )
-  {
-    os << ".names new_n1\n";
-    os << "1\n";
-    defined_names.insert( "new_n1" ); /* we should not have collision here */
-  }
-
-  /* write nodes */
-  topo_ntk.foreach_node( [&]( auto const& n ) {
-    if ( topo_ntk.is_constant( n ) || topo_ntk.is_ci( n ) )
-      return; /* continue */
-
-    /* write truth table of node */
-    auto func = topo_ntk.node_function( n );
-
-    if ( isop( func ).size() == 0 ) /* constants */
-    {
-      if constexpr ( has_has_name_v<Ntk> && has_get_name_v<Ntk> )
-      {
-        auto const s = topo_ntk.make_signal( n );
-        std::string const constant_name = topo_ntk.has_name( s ) ? topo_ntk.get_name( s ) : fmt::format( "new_n{}", topo_ntk.get_node( s ) );
-        os << fmt::format( ".names {}\n", constant_name );
-        os << "0" << '\n';
-        defined_names.insert( constant_name ); /* we should not have collision here */
-      }
-      else
-      {
-        std::string const constant_name = fmt::format( "new_n{}", n );
-        os << fmt::format( ".names {}\n", constant_name );
-        os << "0" << '\n';
-        defined_names.insert( constant_name ); /* we should not have collision here */
-      }
-      return;
-    }
-
-    os << fmt::format( ".names " );
-
-    /* write fanins of node */
-    topo_ntk.foreach_fanin( n, [&]( auto const& f ) {
-      auto f_node = topo_ntk.get_node( f );
-      if constexpr ( has_has_name_v<Ntk> && has_get_name_v<Ntk> )
-      {
-        signal<Ntk> const s = topo_ntk.make_signal( f_node );
-        std::string const fanin_name = topo_ntk.has_name( s ) ? topo_ntk.get_name( s ) : topo_ntk.is_pi( f_node ) ? fmt::format( "pi{}", f_node ) : fmt::format( "new_n{}", f_node );
-        os << fanin_name << ' ';
-      }
-      else
-      {
-        std::string const fanin_name = topo_ntk.is_pi( f_node ) ? fmt::format( "pi{} ", f_node ) : fmt::format( "new_n{} ", f_node );
-        os << fanin_name;
-      }
-    } );
-
-    /* write fanout of node */
-    if constexpr ( has_has_name_v<Ntk> && has_get_name_v<Ntk> )
-    {
-      auto const s = topo_ntk.make_signal( n );
-      std::string const fanout_name = topo_ntk.has_name( s ) ? topo_ntk.get_name( s ) : fmt::format( "new_n{}", topo_ntk.get_node( s ) );
-      os << fanout_name << '\n';
-      defined_names.insert( fanout_name ); /* we should not have collision here */
-    }
-    else
-    {
-      std::string const fanout_name = fmt::format( "new_n{}", n );
-      os << fanout_name << '\n';
-      defined_names.insert( fanout_name ); /* we should not have collision here */
-    }
-
-    int count = 0;
-    for ( auto cube : isop( func ) )
-    {
-      topo_ntk.foreach_fanin( n, [&]( auto const& f, auto index ) {
-        if ( cube.get_mask( index ) && topo_ntk.is_complemented( f ) )
-          cube.flip_bit( index );
-      } );
-
-      cube.print( topo_ntk.fanin_size( n ), os );
-      os << " 1\n";
-      count++;
-    }
-  } );
-
-  auto latch_idx = 0;
-  topo_ntk.foreach_co( [&]( auto const& f, auto index ) {
-    auto f_node = topo_ntk.get_node( f );
-    auto const minterm_string = topo_ntk.is_complemented( f ) ? "0" : "1";
-
-    if ( index < topo_ntk.num_cos() - num_latches ) /* the signal f is a PO */
-    {
-      /* the default name depends on whether the signal is a PI or a regular signal */
-      std::string const node_default_name = topo_ntk.is_pi( f_node ) ? fmt::format( "pi{}", f_node ) : fmt::format( "new_n{}", f_node );
-
-      if constexpr ( has_has_name_v<Ntk> && has_get_name_v<Ntk> && has_has_output_name_v<Ntk> && has_get_output_name_v<Ntk> ) /* with name view */
-      {
-        signal<Ntk> const s = topo_ntk.make_signal( topo_ntk.get_node( f ) );
-
-        /* then we overwrite the default name if we assigned names from name_view */
-        std::string const node_name = topo_ntk.has_name( s ) ? topo_ntk.get_name( s ) : node_default_name;
-
-        /* get the default name of PO */
-        std::string default_output_name = fmt::format( "po{}", index );
-
-        /* over write the name if we have name view */
-        std::string const output_name = topo_ntk.has_output_name( index ) ? topo_ntk.get_output_name( index ) : default_output_name;
-
-        /* we need to bridge the nodes */
-        if ( node_name != output_name && defined_names.find( output_name ) == defined_names.end() )
-        {
-          os << fmt::format( ".names {} {}\n{} 1\n", node_name, output_name, minterm_string );
-          defined_names.insert( output_name );
-        }
-      }
-      else /* without name view */
-      {
-        std::string const node_name = node_default_name;
-        std::string const output_name = fmt::format( "po{}", index );
-        if ( node_name != output_name && defined_names.find( output_name ) == defined_names.end() )
-        {
-          os << fmt::format( ".names {} {}\n{} 1\n", node_name, output_name, minterm_string );
-          defined_names.insert( output_name );
-        }
-      }
-    }
-    else /* the signal f is a RI */
-    {
-      /* the default name depends on whether the signal is a PI or a regular signal */
-      std::string const node_default_name = topo_ntk.is_pi( f_node ) ? fmt::format( "pi{}", f_node ) : fmt::format( "new_n{}", f_node );
-
-      if constexpr ( has_has_name_v<Ntk> && has_get_name_v<Ntk> && has_has_output_name_v<Ntk> && has_get_output_name_v<Ntk> ) /* with name view */
-      {
-        signal<Ntk> const s = topo_ntk.make_signal( topo_ntk.get_node( f ) );
-
-        /* then we overwrite the default name if we assigned names from name_view */
-        std::string const node_name = topo_ntk.has_name( s ) ? topo_ntk.get_name( s ) : node_default_name;
-
-        /* get the default name of RI */
-        std::string default_ri_name = ps.rename_ri_using_node ? node_name : fmt::format( "li{}", latch_idx );
-
-        /* overwrite the name if we have name view */
-        std::string const ri_name = topo_ntk.has_output_name( index ) ? topo_ntk.get_output_name( index ) : default_ri_name;
-
-        /* we need to bridge the nodes */
-        if ( node_name != ri_name && defined_names.find( ri_name ) == defined_names.end() )
-        {
-          os << fmt::format( ".names {} {}\n{} 1\n", node_name, ri_name, minterm_string );
-          defined_names.insert( ri_name );
-        }
-      }
-      else /* without name view */
-      {
-        std::string const node_name = node_default_name;
-
-        /* get the default name of RI */
-        std::string ri_name = ps.rename_ri_using_node ? node_name : fmt::format( "li{}", latch_idx );
-
-        if ( node_name != ri_name && defined_names.find( ri_name ) == defined_names.end() )
-        {
-          os << fmt::format( ".names {} {}\n{} 1\n", node_name, ri_name, minterm_string );
-          defined_names.insert( ri_name );
-        }
-      }
-
-      latch_idx++;
-    }
-  } );
-
-  os << ".end\n";
-  os << std::flush;
+  detail::write_blif( ntk, detail::blif_names<Ntk>( ntk, ps.rename_ri_using_node ), os );
 }
 
 /*! \brief Writes network in BLIF format into a file
+ *
+ * See the `std::ostream` overload for names and for the exceptions, which are thrown before the
+ * file is opened.
  *
  * **Required network functions:**
  * - `fanin_size`
@@ -430,8 +416,10 @@ void write_blif( Ntk const& ntk, std::ostream& os, write_blif_params const& ps =
 template<class Ntk>
 void write_blif( Ntk const& ntk, std::string const& filename, write_blif_params const& ps = {} )
 {
+  detail::blif_names<Ntk> const names( ntk, ps.rename_ri_using_node );
+
   std::ofstream os( filename.c_str(), std::ofstream::out );
-  write_blif( ntk, os, ps );
+  detail::write_blif( ntk, names, os );
   os.close();
 }
 
