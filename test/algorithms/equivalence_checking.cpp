@@ -72,3 +72,13 @@ TEST_CASE( "Equivalence check on two non-equivalent AIGs", "[equivalence_checkin
   CHECK( !*result );
   CHECK( st.counter_example == std::vector<bool>( { true, true } ) );
 }
+
+TEST_CASE( "Equivalence check on networks without inputs", "[equivalence_checking]" )
+{
+  aig_network zero, one;
+  zero.create_po( zero.get_constant( false ) );
+  one.create_po( one.get_constant( true ) );
+
+  CHECK( *equivalence_checking( *miter<aig_network>( zero, zero ) ) );
+  CHECK( !*equivalence_checking( *miter<aig_network>( zero, one ) ) );
+}

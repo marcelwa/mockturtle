@@ -46,6 +46,7 @@ v0.4 (not yet released)
     - XAG resubstitution (`xag_resubstitution`) `#658 <https://github.com/lsils/mockturtle/pull/658>`_
     - Cycle-accurate simulation of sequential networks (`simulate_sequential`) `#708 <https://github.com/lsils/mockturtle/pull/708>`_
     - Simulate networks whose gates precede their fanins in index order or whose outputs refer to dead nodes (`simulate`, `simulate_nodes`, `simulate_buffered`, `simulate_sequential`)
+    - Keep the names of inputs that gates forward (`node_resynthesis`), and accept networks without inputs (`functional_reduction`, `equivalence_checking`)
 * I/O:
     - Write gates to GENLIB file (`write_genlib`) `#606 <https://github.com/lsils/mockturtle/pull/606>`_
     - Number nodes topologically when writing AIGER files, so that networks may have dead nodes or inputs created after gates, and support names of any length (`write_aiger`)
