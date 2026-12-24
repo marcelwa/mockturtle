@@ -114,3 +114,27 @@ TEST_CASE( "DSD decomposition on random functions of different size", "[dsd_deco
     }
   }
 }
+
+TEST_CASE( "Full DSD decomposition on some 4-input functions into k-LUT networks", "[dsd_decomposition]" )
+{
+  std::vector<std::string> functions = { "b0bb", "00b0", "0804", "090f" };
+
+  for ( auto const& func : functions )
+  {
+    kitty::dynamic_truth_table table( 4u );
+    kitty::create_from_hex_string( table, func );
+
+    klut_network klut;
+    std::vector<klut_network::signal> pis( 4u );
+    std::generate( pis.begin(), pis.end(), [&]() { return klut.create_pi(); } );
+
+    auto fn = [&]( kitty::dynamic_truth_table const&, std::vector<klut_network::signal> const& ) {
+      CHECK( false );
+      return klut.get_constant( false );
+    };
+    klut.create_po( dsd_decomposition( klut, table, pis, fn ) );
+
+    default_simulator<kitty::dynamic_truth_table> sim( table.num_vars() );
+    CHECK( simulate<kitty::dynamic_truth_table>( klut, sim )[0] == table );
+  }
+}
