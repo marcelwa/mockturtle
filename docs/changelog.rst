@@ -52,6 +52,7 @@ v0.4 (not yet released)
 * I/O:
     - Write gates to GENLIB file (`write_genlib`) `#606 <https://github.com/lsils/mockturtle/pull/606>`_
     - Number nodes topologically when writing AIGER files, so that networks may have dead nodes or inputs created after gates, and support names of any length (`write_aiger`)
+    - Keep generated names apart from the names of other signals when writing BLIF files, reject interface names that BLIF cannot represent, and write no buffer for an output whose gate has no name of its own (`write_blif`)
 * Views:
     - Add cost view to evaluate costs in the network and to maintain contexts (`cost_view`) `#554 <https://github.com/lsils/mockturtle/pull/554>`_
     - Support for external don't cares (`dont_care_view`) `#585 <https://github.com/lsils/mockturtle/pull/585>`_
