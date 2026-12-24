@@ -8,6 +8,7 @@
 #include <kitty/dynamic_truth_table.hpp>
 #include <kitty/operations.hpp>
 #include <kitty/operators.hpp>
+#include <kitty/print.hpp>
 
 using namespace mockturtle;
 
@@ -117,6 +118,18 @@ TEST_CASE( "create binary operations in a k-LUT network", "[klut]" )
 
   klut.create_and( x2, x1 );
   CHECK( klut.size() == 6 );
+}
+
+TEST_CASE( "compare signals in a k-LUT network", "[klut]" )
+{
+  klut_network klut;
+
+  const auto x1 = klut.create_pi();
+  const auto x2 = klut.create_pi();
+
+  /* bit i is the value for x1 = i & 1 and x2 = i >> 1 */
+  CHECK( kitty::to_hex( klut.node_function( klut.create_lt( x1, x2 ) ) ) == "4" );
+  CHECK( kitty::to_hex( klut.node_function( klut.create_le( x1, x2 ) ) ) == "d" );
 }
 
 TEST_CASE( "clone a k-LUT network", "[klut]" )
