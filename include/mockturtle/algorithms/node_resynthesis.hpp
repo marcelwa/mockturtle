@@ -144,7 +144,8 @@ public:
 
         if constexpr ( has_has_name_v<NtkSource> && has_get_name_v<NtkSource> && has_set_name_v<NtkDest> )
         {
-          if ( ntk.has_name( ntk.make_signal( n ) ) )
+          /* a gate that collapses onto an input must not rename it */
+          if ( ntk.has_name( ntk.make_signal( n ) ) && ( !ntk_dest.is_ci( ntk_dest.get_node( f ) ) || ntk_dest.is_complemented( f ) ) )
             ntk_dest.set_name( f, ntk.get_name( ntk.make_signal( n ) ) );
         }
 

@@ -463,6 +463,16 @@ void functional_reduction( Ntk& ntk, functional_reduction_params const& ps = {},
   static_assert( has_substitute_node_v<Ntk>, "Ntk does not implement the substitute_node method" );
   static_assert( has_visited_v<Ntk>, "Ntk does not implement the visited method" );
 
+  /* networks without inputs have nothing to simulate */
+  if ( ntk.num_pis() == 0u )
+  {
+    if ( pst )
+    {
+      *pst = {};
+    }
+    return;
+  }
+
   validator_params vps;
   vps.max_clauses = ps.max_clauses;
   vps.conflict_limit = ps.conflict_limit;

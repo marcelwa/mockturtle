@@ -13,6 +13,7 @@
 #include <mockturtle/networks/mig.hpp>
 #include <mockturtle/networks/xag.hpp>
 #include <mockturtle/networks/xmg.hpp>
+#include <mockturtle/views/names_view.hpp>
 
 #include <kitty/constructors.hpp>
 #include <kitty/dynamic_truth_table.hpp>
@@ -359,4 +360,28 @@ TEST_CASE( "Node resynthesis with direct synthesis", "[node_resynthesis]" )
     const auto xmg = node_resynthesis<xmg_network>( klut, xmg_resyn );
     CHECK( simulate<kitty::dynamic_truth_table>( xmg, { 3u } )[0] == tt );
   }
+}
+
+TEST_CASE( "Node resynthesis keeps the names of inputs that gates forward", "[node_resynthesis]" )
+{
+  kitty::dynamic_truth_table projection( 2 );
+  kitty::create_nth_var( projection, 0 );
+
+  names_view<klut_network> klut;
+  const auto a = klut.create_pi( "a" );
+  const auto b = klut.create_pi( "b" );
+  const auto wire = klut.create_node( { a, b }, projection );
+  const auto gate = klut.create_and( a, b );
+  klut.set_name( wire, "wire" );
+  klut.set_name( gate, "gate" );
+  klut.create_po( wire, "x" );
+  klut.create_po( gate, "y" );
+
+  mig_npn_resynthesis resyn;
+  const auto mig = node_resynthesis<names_view<mig_network>>( klut, resyn );
+
+  CHECK( mig.po_at( 0 ) == mig.make_signal( mig.pi_at( 0 ) ) );
+  CHECK( mig.get_name( mig.make_signal( mig.pi_at( 0 ) ) ) == "a" );
+  CHECK( mig.get_name( mig.make_signal( mig.pi_at( 1 ) ) ) == "b" );
+  CHECK( mig.get_name( mig.po_at( 1 ) ) == "gate" );
 }
