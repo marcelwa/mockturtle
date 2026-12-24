@@ -36,6 +36,7 @@
 
 #include <algorithm>
 #include <array>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <unordered_set>
@@ -160,6 +161,11 @@ public:
       }
       add_node( *next, gates );
     }
+
+    /* A gate duplicated into the window can also root a cell that was not added. */
+    std::copy_if( _storage->_gates.begin(), _storage->_gates.end(),
+                  std::inserter( _storage->_nodes, _storage->_nodes.end() ),
+                  [&]( auto const& g ) { return Ntk::is_cell_root( g ); } );
 
     find_leaves_and_roots();
     set_indexes();

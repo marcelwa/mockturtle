@@ -1,7 +1,9 @@
 #include <catch.hpp>
 
+#include <algorithm>
 #include <limits>
 #include <random>
+#include <vector>
 
 #include <mockturtle/algorithms/collapse_mapped.hpp>
 #include <mockturtle/algorithms/lut_mapping.hpp>
@@ -256,4 +258,41 @@ TEST_CASE( "SAT-LUT mapping optimizes within the window boundary", "[satlut_mapp
     satlut_mapping<decltype( mapped ), true>( mapped, std::numeric_limits<uint32_t>::max() );
   }
   check_sat_mapping( mapped, 2u );
+}
+
+TEST_CASE( "Windowed SAT-LUT mapping keeps cells that use a gate duplicated into the window", "[satlut_mapping]" )
+{
+  for ( auto seed = 0u; seed < 100u; ++seed )
+  {
+    CAPTURE( seed );
+    std::mt19937 rng( seed );
+    aig_network aig;
+    std::vector<aig_network::signal> signals;
+    for ( auto i = 0u; i < 8u; ++i )
+      signals.push_back( aig.create_pi() );
+    const auto pick = [&]() {
+      const auto index = signals.size() - 1 - rng() % std::min<std::size_t>( signals.size(), 30u );
+      return signals[index] ^ ( rng() % 2u );
+    };
+    for ( auto i = 0u; i < 300u; ++i )
+    {
+      const auto a = pick();
+      const auto b = pick();
+      signals.push_back( rng() % 3u ? aig.create_and( a, b ) : aig.create_xor( a, b ) );
+    }
+    for ( auto i = 0u; i < 10u; ++i )
+      aig.create_po( signals[signals.size() - 1 - i] );
+
+    mapping_view mapped{ aig };
+    satlut_mapping_params ps;
+    ps.cut_enumeration_ps.cut_size = 4;
+    ps.conflict_limit = 1000;
+    lut_mapping_params seed_ps;
+    seed_ps.cut_enumeration_ps.cut_size = 4;
+    lut_mapping( mapped, seed_ps );
+    if ( !mapped.has_mapping() )
+      continue; /* all outputs are constants or inputs */
+    satlut_mapping( mapped, 64u, ps );
+    check_sat_equivalence( mapped );
+  }
 }
