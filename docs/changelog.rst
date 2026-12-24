@@ -31,6 +31,7 @@ v0.4 (not yet released)
     - Extended LUT mapping for delay and area (`lut_map`) `#581 <https://github.com/lsils/mockturtle/pull/581>`_
     - Keep LUT truth-table widths consistent when removing unused fanins from non-prefix support (`lut_map`) `#725 <https://github.com/lsils/mockturtle/pull/725>`_
     - Support for external don't cares (mainly in `circuit_validator`, `sim_resub`, `miter` and `equivalence_checking_bill`) `#585 <https://github.com/lsils/mockturtle/pull/585>`_
+    - Keep the names of inputs that gates forward (`node_resynthesis`), and accept networks without inputs (`functional_reduction`, `equivalence_checking`)
     - Register retiming (`retime`) `#594 <https://github.com/lsils/mockturtle/pull/594>`_
     - AQFP buffer insertion & optimization updates (`buffer_insertion`, `aqfp_retiming`) `#594 <https://github.com/lsils/mockturtle/pull/594>`_
     - Mapping of sequential networks (`map`, `seq_map`) `#599 <https://github.com/lsils/mockturtle/pull/599>`_
@@ -46,7 +47,6 @@ v0.4 (not yet released)
     - XAG resubstitution (`xag_resubstitution`) `#658 <https://github.com/lsils/mockturtle/pull/658>`_
     - Cycle-accurate simulation of sequential networks (`simulate_sequential`) `#708 <https://github.com/lsils/mockturtle/pull/708>`_
     - Simulate networks whose gates precede their fanins in index order or whose outputs refer to dead nodes (`simulate`, `simulate_nodes`, `simulate_buffered`, `simulate_sequential`)
-    - Keep the names of inputs that gates forward (`node_resynthesis`), and accept networks without inputs (`functional_reduction`, `equivalence_checking`)
 * I/O:
     - Write gates to GENLIB file (`write_genlib`) `#606 <https://github.com/lsils/mockturtle/pull/606>`_
     - Number nodes topologically when writing AIGER files, so that networks may have dead nodes or inputs created after gates, and support names of any length (`write_aiger`)
